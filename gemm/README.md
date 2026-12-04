@@ -116,6 +116,16 @@ traffic is 4/64 = 6.25 percent of the int8 payload; at group 32 it is 12.5
 percent. fp16 scales would halve that overhead but are not needed to establish
 the main result.
 
+The error floor is easy to estimate. Symmetric int8 rounding is roughly uniform
+within each quantization bin. For Gaussian data, a per-token absmax is already
+several standard deviations, so ordinary channels lose most of their effective
+resolution. That is why a single-token scale is not accuracy-neutral even before
+extreme LLM outliers are introduced. Grouped scales and the residual-int8 term
+attack different halves of the problem: grouping localizes outliers, while the
+residual term directly reduces activation rounding error. Neither reduces the
+irreducible weight rounding error; only finer weight groups, calibration, or
+mixed-precision weight columns can do that.
+
 ### Outlier fallback
 
 If a model cannot tolerate grouped W8A8 error, the least bad fallback is not

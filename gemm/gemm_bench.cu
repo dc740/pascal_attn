@@ -310,10 +310,16 @@ __global__ void quantize_rows_group_kernel(
     const int g = wid - row * gnum;
     const int col0 = g * GROUP;
 
+    constexpr int VPT = (GROUP + 31) / 32;
+    float vals[VPT];
     float mx = 0.0f;
-    for (int i = lane; i < GROUP; i += 32) {
+#pragma unroll
+    for (int j = 0; j < VPT; ++j) {
+        const int i = lane + 32 * j;
         const int col = col0 + i;
-        if (col < K) mx = fmaxf(mx, fabsf(__ldg(src + (size_t)row * (size_t)K + col)));
+        vals[j] = 0.0f;
+        if (i < GROUP && col < K) vals[j] = __ldg(src + (size_t)row * (size_t)K + col);
+        mx = fmaxf(mx, fabsf(vals[j]));
     }
     mx = warp_max_reduce(mx);
     const float scale = quant_scale_from_max(mx);
@@ -321,46 +327,68 @@ __global__ void quantize_rows_group_kernel(
 
     int8_t* out = qdst + (size_t)row * (size_t)kpad + col0;
     int8_t* outres = qdst + (size_t)rows * (size_t)kpad + (size_t)row * (size_t)kpad + col0;
-    for (int i = lane; i < GROUP; i += 32) {
+#pragma unroll
+    for (int j = 0; j < VPT; ++j) {
+        const int i = lane + 32 * j;
         const int col = col0 + i;
         int q = 0;
         int qr = 0;
-        if (col < K) {
-            const float v = __ldg(src + (size_t)row * (size_t)K + col);
+        if (i < GROUP && col < K) {
+            const float v = vals[j];
             q = quant_round(v / scale);
             if (residual_act) {
                 const float r = v - (float)q * scale;
                 qr = quant_round(r / (scale * (1.0f / 256.0f)));
             }
         }
-        out[i] = (int8_t)q;
-        if (residual_act) outres[i] = (int8_t)qr;
+        if (i < GROUP) {
+            out[i] = (int8_t)q;
+            if (residual_act) outres[i] = (int8_t)qr;
+        }
     }
 }
 
-// One warp per row/token, one scale for the whole K dimension.
+// One 256-thread block per row/token, one scale for the whole K dimension.
+// The block reduction is more parallel than a one-warp token quantizer; this
+// matters because batch 1 otherwise exposes only one warp of quantization work.
 __global__ void quantize_rows_token_kernel(
         const float* __restrict__ src,
         int8_t* __restrict__ qdst,
         float* __restrict__ scales,
         int rows, int K, int kpad, bool residual_act) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int warps_per_block = blockDim.x >> 5;
-    const int row = blockIdx.x * warps_per_block + warp;
+    const int row = blockIdx.x;
     if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ float warp_max[8];
+    __shared__ float scale_shared;
 
     float mx = 0.0f;
-    for (int col = lane; col < K; col += 32) {
+    for (int col = tid; col < K; col += blockDim.x) {
         mx = fmaxf(mx, fabsf(__ldg(src + (size_t)row * (size_t)K + col)));
     }
-    mx = warp_max_reduce(mx);
-    const float scale = quant_scale_from_max(mx);
-    if (lane == 0) scales[row] = scale;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 32));
+    }
+    if (lane == 0) warp_max[warp] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float m0 = warp_max[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) m0 = fmaxf(m0, warp_max[i]);
+        const float scale = quant_scale_from_max(m0);
+        warp_max[0] = scale;
+        scale_shared = scale;
+        scales[row] = scale;
+    }
+    __syncthreads();
+    const float scale = scale_shared;
 
     int8_t* out = qdst + (size_t)row * (size_t)kpad;
     int8_t* outres = qdst + (size_t)rows * (size_t)kpad + (size_t)row * (size_t)kpad;
-    for (int col = lane; col < kpad; col += 32) {
+    for (int col = tid; col < kpad; col += blockDim.x) {
         int q = 0;
         int qr = 0;
         if (col < K) {
@@ -392,9 +420,7 @@ static void launch_quant_rows(const float* src, int8_t* qdst, float* scales,
                               bool residual_act = false, cudaStream_t stream = 0) {
     if (!grouped) {
         constexpr int THREADS = 256;
-        constexpr int WPB = THREADS / 32;
-        const int blocks = (rows + WPB - 1) / WPB;
-        quantize_rows_token_kernel<<<blocks,THREADS,0,stream>>>(src,qdst,scales,rows,K,kpad,residual_act);
+        quantize_rows_token_kernel<<<rows,THREADS,0,stream>>>(src,qdst,scales,rows,K,kpad,residual_act);
         return;
     }
     switch (group) {

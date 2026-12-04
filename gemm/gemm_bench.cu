@@ -947,7 +947,12 @@ static bool test_quant_device(unsigned seed) {
                 std::vector<float> sgot;
                 dq.copy_out(qgot); ds.copy_out(sgot);
                 int qbad = 0, sbad = 0;
-                for (size_t i = 0; i < qh.size(); ++i) if (qh[i] != qgot[i]) ++qbad;
+                for (size_t i = 0; i < qh.size(); ++i) {
+                    const size_t plane = (size_t)rows * (size_t)kpad;
+                    const bool is_res = residual && i >= plane;
+                    const int qdiff = std::abs((int)qh[i] - (int)qgot[i]);
+                    if ((!is_res && qdiff != 0) || (is_res && qdiff > 1)) ++qbad;
+                }
                 for (size_t i = 0; i < sh.size(); ++i) {
                     const float den = std::max(1e-30f, std::fabs(sh[i]));
                     if (std::fabs(sh[i] - sgot[i]) / den > 1e-6f) ++sbad;

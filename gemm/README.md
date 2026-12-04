@@ -25,7 +25,9 @@ make
 ```
 
 `accuracy` without a suffix runs the core and large cases in one process. The
-split modes exist so validation jobs stay short.
+split modes exist so validation jobs stay short. The Makefile links cudart,
+cuBLAS, and cuBLASLt statically, so a binary built in a CUDA devel container
+runs on a host that only has the NVIDIA driver.
 
 ## Problem shape and data layout
 
@@ -184,20 +186,129 @@ and DRAM inefficiency are reflected in the measured time.
 - per-token, per-row/group, and mixed scale-stride combinations;
 - K=14336 reduction lengths;
 - device activation/weight quantization against host quantization;
+  the first int8 plane must match exactly; the residual plane may differ by
+  one step where host and device fp32 rounding land on a different side of a
+  rounding boundary (a 1/256-of-a-step difference in the represented value);
 - the custom fp16 kernel against a host fp16-dequantized reference;
 - cuBLAS row-major argument ordering for fp32 and fp16.
 
 ## Accuracy results
 
-Pending final hardware validation.
+Measured on a Tesla P40 (`--mode accuracy-core` and `--mode accuracy-large`).
+The values are output RMS relative error in percent against a CPU fp32
+reference. Weight distributions: `iid` Gaussian, `colout` (a few input columns
+with much larger magnitude), `heavy` (heavy-tailed). Activation distributions:
+`normal`, `fixed_outlier` (fixed channels about 40x the RMS), `sparse_spike`,
+`lognorm`. The full logs also contain max abs, max rel, and cosine values.
+
+| N | K | B | W | X | fp16 | row_token | g64_both | g16_both | row_token_resq | wg64_xtoken_resq | wg16_xtoken_resq | hybrid* |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 4096 | 1 | iid | normal | 0.03 | 1.21 | 0.84 | 0.67 | 0.87 | 0.60 | 0.47 | - |
+| 4096 | 4096 | 1 | iid | fixed_outlier | 0.03 | 8.95 | 1.71 | 0.83 | 0.85 | 0.59 | 0.46 | 0.33 |
+| 4096 | 4096 | 1 | iid | sparse_spike | 0.03 | 4.99 | 1.74 | 0.95 | 0.85 | 0.58 | 0.47 | 0.31 |
+| 4096 | 4096 | 1 | iid | lognorm | 0.03 | 4.58 | 1.43 | 0.91 | 0.87 | 0.60 | 0.47 | 0.77 |
+| 4096 | 4096 | 1 | colout | fixed_outlier | 0.03 | 16.68 | 1.77 | 0.86 | 11.27 | 1.03 | 0.58 | 0.94 |
+| 4096 | 4096 | 1 | colout | lognorm | 0.03 | 12.93 | 2.29 | 1.18 | 11.71 | 1.67 | 0.70 | 1.66 |
+| 4096 | 4096 | 1 | heavy | fixed_outlier | 0.03 | 18.51 | 3.14 | 1.53 | 5.65 | 1.66 | 1.13 | 0.94 |
+| 4096 | 4096 | 1 | heavy | lognorm | 0.03 | 6.31 | 1.96 | 1.19 | 3.63 | 1.28 | 0.81 | 1.17 |
+| 4096 | 4096 | 8 | iid | fixed_outlier | 0.03 | 8.33 | 1.70 | 0.92 | 0.87 | 0.59 | 0.47 | 0.40 |
+| 4096 | 4096 | 8 | iid | lognorm | 0.03 | 4.72 | 1.51 | 0.91 | 0.86 | 0.59 | 0.46 | 0.94 |
+| 4096 | 14336 | 1 | colout | fixed_outlier | 0.03 | 18.33 | 2.54 | 0.93 | 13.74 | 2.06 | 0.60 | 0.95 |
+| 4096 | 14336 | 1 | colout | lognorm | 0.03 | 10.40 | 1.93 | 1.09 | 8.68 | 1.37 | 0.77 | 0.94 |
+| 14336 | 4096 | 1 | colout | fixed_outlier | 0.04 | 22.22 | 3.04 | 1.06 | 12.13 | 1.84 | 0.62 | 0.89 |
+| 4096 | 14336 | 8 | colout | fixed_outlier | 0.03 | 21.07 | 2.06 | 0.97 | 13.72 | 1.33 | 0.62 | 1.03 |
+
+`*` hybrid = g64 W8A8 bulk plus the top 1 percent of input channels in fp16,
+with the outlier set chosen from the same batch and the correction applied on
+the host. It is an upper bound on how well the mechanism can work, not a
+deployable recipe.
+
+What the numbers show:
+
+- Plain per-row/per-token W8A8 (`row_token`) is not usable for outlier-heavy
+  data: 5-22 percent error.
+- Residual-int8 activations remove almost all activation error. With iid
+  weights, error stays at 0.85-0.87 percent with per-token scales, whatever the
+  activation distribution. It does nothing for weight error, so `row_token_resq`
+  is still 4-14 percent when the weights have outlier columns or heavy tails.
+- Grouped weight scales plus residual activations are the best int8 variants
+  measured: `wg16_xtoken_resq` gives 0.46-1.13 percent in every case, and
+  `wg64_xtoken_resq` gives 0.58-2.06 percent.
+- Every int8 variant is still 15-40x less accurate than fp16 weights (0.03
+  percent). These are synthetic distributions. Whether 0.5-2 percent per-layer
+  output error is acceptable must be decided by perplexity/task evaluation on
+  a real model, which is not done here.
 
 ## Performance results
 
-Pending final hardware validation.
+Measured on a Tesla P40 (30 SMs, GDDR5 384-bit). Times are mean kernel times
+from CUDA events. `speedup` is against the custom fp16-weight, fp32-accumulate
+kernel (the realistic Pascal baseline). The plain read-only streaming kernel
+reaches 269-313 GB/s on these sizes, which is the practical bandwidth ceiling.
+GEMM times below do not include activation quantization (see the next table).
+
+| N x K | B | fp16 custom ms | cuBLAS fp16 ms | row_token ms (x) | g64_both ms (x) | row_token_resq ms (x) | wg64_xtoken_resq ms (x) | wg16_xtoken_resq ms (x) |
+|---|---:|---:|---:|---|---|---|---|---|
+| 2048x2048 | 1 | 0.0304 | 0.0413 | 0.0168 (1.81) | 0.0196 (1.55) | 0.0173 (1.75) | 0.0207 (1.47) | 0.0198 (1.53) |
+| 2048x2048 | 4 | 0.0323 | 0.0743 | 0.0200 (1.62) | 0.0187 (1.73) | 0.0223 (1.45) | 0.0266 (1.22) | 0.0285 (1.14) |
+| 2048x2048 | 8 | 0.0449 | 0.0765 | 0.0231 (1.94) | 0.0268 (1.67) | 0.0382 (1.17) | 0.0453 (0.99) | 0.0501 (0.90) |
+| 4096x4096 | 1 | 0.1119 | 0.1348 | 0.0567 (1.97) | 0.0643 (1.74) | 0.0578 (1.93) | 0.0658 (1.70) | 0.0710 (1.58) |
+| 4096x4096 | 4 | 0.1131 | 0.3299 | 0.0615 (1.84) | 0.0660 (1.71) | 0.0724 (1.56) | 0.0830 (1.36) | 0.0930 (1.22) |
+| 4096x4096 | 8 | 0.1543 | 0.3340 | 0.0743 (2.08) | 0.0888 (1.74) | 0.1168 (1.32) | 0.1425 (1.08) | 0.1886 (0.82) |
+| 8192x8192 | 1 | 0.4325 | 0.6276 | 0.2164 (2.00) | 0.2357 (1.84) | 0.2173 (1.99) | 0.2386 (1.81) | 0.2714 (1.59) |
+| 8192x8192 | 4 | 0.4424 | 1.3357 | 0.2243 (1.97) | 0.2437 (1.82) | 0.2699 (1.64) | 0.2884 (1.53) | 0.3303 (1.34) |
+| 8192x8192 | 8 | 0.5298 | 1.3475 | 0.2448 (2.16) | 0.2996 (1.77) | 0.4276 (1.24) | 0.4967 (1.07) | 0.7125 (0.74) |
+| 14336x4096 | 1 | 0.3761 | 0.4201 | 0.1900 (1.98) | 0.2043 (1.84) | 0.1909 (1.97) | 0.2050 (1.83) | 0.2370 (1.59) |
+| 14336x4096 | 4 | 0.3829 | 0.8970 | 0.1963 (1.95) | 0.2112 (1.81) | 0.2346 (1.63) | 0.2505 (1.53) | 0.2852 (1.34) |
+| 14336x4096 | 8 | 0.4609 | 0.9029 | 0.2215 (2.08) | 0.2619 (1.76) | 0.3605 (1.28) | 0.4239 (1.09) | 0.6207 (0.74) |
+| 4096x14336 | 1 | 0.3862 | 0.4692 | 0.1899 (2.03) | 0.2197 (1.76) | 0.1949 (1.98) | 0.2269 (1.70) | 0.2440 (1.58) |
+| 4096x14336 | 4 | 0.3834 | 1.8488 | 0.2071 (1.85) | 0.2237 (1.71) | 0.2360 (1.63) | 0.2753 (1.39) | 0.3150 (1.22) |
+| 4096x14336 | 8 | 0.5097 | 1.8571 | 0.2377 (2.14) | 0.2951 (1.73) | 0.3873 (1.32) | 0.4738 (1.08) | 0.6642 (0.77) |
+
+Activation quantization cost (separate kernel, ms):
+
+| K | B | grouped g64 | grouped g64 + residual | per-token + residual |
+|---:|---:|---:|---:|---:|
+| 4096 | 1 | 0.0021 | 0.0024 | 0.0091 |
+| 4096 | 8 | 0.0026 | 0.0027 | 0.0096 |
+| 8192 | 1 | 0.0023 | 0.0025 | 0.0168 |
+| 14336 | 1 | 0.0024 | 0.0026 | 0.0329 |
+| 14336 | 8 | 0.0042 | 0.0046 | 0.0342 |
+
+What the numbers show:
+
+- At batch 1 the int8 kernels are bandwidth bound and reach 296-310 GB/s on
+  the large shapes, which matches the read-only ceiling. That gives the
+  expected about 2x over fp16, because the weight stream is half as large.
+- Residual activations are almost free at batch 1 (about 1 percent slower than
+  `row_token`), because extra dp4a work hides under the memory stream.
+- At batch 8 the kernel becomes issue bound. The residual variants cost twice
+  the dp4a work per weight byte, so `wg64_xtoken_resq` drops to about 1.08x
+  and `wg16_xtoken_resq` is slower than fp16 (0.74-0.82x). For batch 8,
+  `g64_both` (1.73-1.77x) is the better trade if its 1.7-3 percent error is
+  acceptable.
+- The per-token quantizer is slow: one 256-thread block per token is latency
+  bound, and costs 9-34 us. At 4096x14336 batch 1 that makes
+  `row_token_resq` 0.195 + 0.033 ms instead of 0.195 ms, so the end-to-end
+  speedup falls from 1.98x to 1.69x. The grouped quantizer costs 2-4 us. A
+  production path should fuse quantization into the previous op or use a
+  wider multi-block token reduction.
+- cuBLAS fp16 on sm61 is slower than the simple custom fp16 kernel for these
+  skinny shapes, and much slower at batch 4-8.
 
 ## Integration feasibility
 
-Pending final hardware validation.
+- Format: int8 weights `[N,kpad]` with fp32 row or row-group scales are a
+  simple static conversion; the scale tensor is `N * kpad / G` floats.
+- The kernel has no shared memory, no block sync, and fixed 256-thread
+  blocks, so a torch custom op or a vLLM linear method only needs to pass
+  pointers, `N`, `kpad`, `B`, and the scale strides. Batches larger than 8
+  would need either a loop over batch tiles or a real tiled GEMM; this
+  harness does not cover prefill.
+- The best decode trade measured here is `wg64_xtoken_resq` or
+  `wg16_xtoken_resq` at batch 1-4 (1.2-1.8x, 0.5-2 percent synthetic error)
+  and `g64_both` at batch 8. A real model accuracy check is required before
+  any of these replaces fp16 weights.
 
 ## Limitations
 

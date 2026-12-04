@@ -1328,7 +1328,32 @@ static void print_acc_line(const AccuracyCase& c, const char* scheme, const Metr
                 c.N,c.K,c.B,c.wdist,c.xdist,scheme,m.max_abs,m.max_rel,m.max_rel_sig,m.rms_rel_pct,m.cosine,m.rms_ref);
 }
 
-static int run_accuracy(int device, int part) {
+// Weight files contain native little-endian uint32 N,K followed by row-major fp32.
+static bool read_weights(const std::string& path, int& N, int& K, std::vector<float>& W) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { std::perror("weights file"); return false; }
+    uint32_t dims[2] = {};
+    bool ok = std::fread(dims, sizeof(uint32_t), 2, f) == 2;
+    // Bound host allocation and keep the fp16 device baseline below 128 MiB.
+    ok = ok && dims[0] > 0 && dims[0] <= 65536 && dims[1] > 0 && dims[1] <= 65536
+            && (uint64_t)dims[0] * dims[1] <= 64u * 1024u * 1024u;
+    if (ok) {
+        N = (int)dims[0]; K = (int)dims[1];
+        W.resize((size_t)N * K);
+        ok = std::fread(W.data(), sizeof(float), W.size(), f) == W.size()
+             && std::fgetc(f) == EOF && !std::ferror(f);
+        for (float v : W) ok = ok && std::isfinite(v);
+    }
+    std::fclose(f);
+    if (!ok) std::fprintf(stderr, "invalid weights file: expected bounded N,K and finite fp32 payload\n");
+    return ok;
+}
+
+static int run_accuracy(int device, int part, const std::string& weights_file = "",
+                        const std::string& xdist = "normal") {
+    int real_N = 0, real_K = 0;
+    std::vector<float> real_W;
+    if (!weights_file.empty() && !read_weights(weights_file, real_N, real_K, real_W)) return 2;
     CUDA_CHECK(cudaSetDevice(device));
 
     std::vector<Scheme> schemes = {
@@ -1361,6 +1386,11 @@ static int run_accuracy(int device, int part) {
     cases.push_back({14336,4096,1,"colout","fixed_outlier"});
     cases.push_back({4096,14336,8,"colout","fixed_outlier"});
 
+    if (!weights_file.empty()) {
+        cases = {{real_N,real_K,8,"real",xdist.c_str()}};
+        schemes = {Scheme{64,true,true,"g64_both"},
+                   Scheme{16,true,false,"wg16_xtoken_resq",true}};
+    }
     uint64_t seedbase = 1000;
     for (const AccuracyCase& c : cases) {
         const bool is_large = !(c.N == 4096 && c.K == 4096);
@@ -1369,7 +1399,8 @@ static int run_accuracy(int device, int part) {
         std::vector<float> W((size_t)c.N * c.K);
         std::vector<float> X((size_t)c.B * c.K);
         const uint64_t seed = seedbase + (uint64_t)c.N * 131u + (uint64_t)c.K * 17u + (uint64_t)c.B;
-        make_weights(W,c.N,c.K,c.wdist,seed);
+        if (weights_file.empty()) make_weights(W,c.N,c.K,c.wdist,seed);
+        else W = real_W;
         make_activations(X,c.B,c.K,c.xdist,seed + 5);
         double xse = 0.0, xmax = 0.0;
         for (float v : X) {
@@ -1473,6 +1504,7 @@ static int run_accuracy(int device, int part) {
             dXhp.copy_in(Xhp);
             dXfp.copy_in(Xfp);
             for (int wg16 : {0, 64, 16}) {
+                if (!weights_file.empty() && wg16 == 0) continue;
                 const WeightQuantCache* qwptr = nullptr;
                 for (const auto& q : wcache) {
                     if (q.group == wg16 && q.grouped == (wg16 != 0)) qwptr = &q;
@@ -1508,7 +1540,7 @@ static int run_accuracy(int device, int part) {
         // mean absolute activation in this batch are removed from the int8 bulk and their
         // fp16 correction is added on CPU. Production selection would use calibration data,
         // so this is best read as an upper-bound mechanism test rather than a completed recipe.
-        if (std::string(c.xdist) != "normal") {
+        if (weights_file.empty() && std::string(c.xdist) != "normal") {
             const int nout = std::max(1, c.K / 100);
             std::vector<double> score(c.K, 0.0);
             for (int b = 0; b < c.B; ++b) {
@@ -1729,23 +1761,37 @@ static void usage(const char* argv0) {
         "  correctness: integer-exact kernel, quantizer, fp16, and cuBLAS layout tests\n"
         "  accuracy: synthetic normal/outlier activation distributions vs fp32 reference\n"
         "  accuracy-core / accuracy-large: split accuracy runs for short validation jobs\n"
-        "  bench: streaming bandwidth, dp4a, fp16, and cuBLAS timings\n", argv0);
+        "  bench: streaming bandwidth, dp4a, fp16, and cuBLAS timings\n"
+        "  accuracy --weights-file FILE: full real matrix, B=8, four int8 variants + fp16 baseline\n"
+        "    FILE: little-endian uint32 N,K then N*K finite fp32 row-major values (max 64M)\n"
+        "    --activation-dist normal|fixed_outlier|sparse_spike|lognorm (default normal)\n", argv0);
 }
 
 int main(int argc, char** argv) {
-    std::string mode;
+    std::string mode, weights_file, xdist = "normal";
     int device = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (a == "--device" && i + 1 < argc) device = std::atoi(argv[++i]);
+        else if (a == "--weights-file" && i + 1 < argc) weights_file = argv[++i];
+        else if (a == "--activation-dist" && i + 1 < argc) xdist = argv[++i];
         else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown/incomplete argument %s\n", a.c_str()); usage(argv[0]); return 2; }
     }
     if (mode.empty()) { usage(argv[0]); return 2; }
 
+    if ((!weights_file.empty() || xdist != "normal") && mode != "accuracy") {
+        std::fprintf(stderr, "file/distribution options require --mode accuracy\n"); return 2;
+    }
+    if (xdist != "normal" && xdist != "fixed_outlier" && xdist != "sparse_spike" && xdist != "lognorm") {
+        std::fprintf(stderr, "unknown activation distribution\n"); return 2;
+    }
+    if (weights_file.empty() && xdist != "normal") {
+        std::fprintf(stderr, "--activation-dist requires --weights-file\n"); return 2;
+    }
     if (mode == "correctness") return run_correctness(device);
-    if (mode == "accuracy") return run_accuracy(device,0);
+    if (mode == "accuracy") return run_accuracy(device,0,weights_file,xdist);
     if (mode == "accuracy-core") return run_accuracy(device,1);
     if (mode == "accuracy-large") return run_accuracy(device,2);
     if (mode == "bench") return run_bench(device);

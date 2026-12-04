@@ -80,7 +80,7 @@ static bool valid_scheme(const Scheme& s) {
 // ---------------- int8 dp4a kernel ----------------
 // W: [N,Kpad] int8 row-major, X: [batch,Kpad] int8 row-major, Y: [batch,N] fp32.
 // Zero padding makes all vector loads unguarded. GROUP is a power-of-two multiple of 16.
-// A warp owns one output row. Lane lanes read consecutive 16-byte chunks, so every
+// A warp owns one output row. Lanes read consecutive 16-byte chunks, so every
 // warp iteration streams one contiguous 512-byte span of the weight row.
 
 template<int BATCH, int GROUP, bool RESIDUAL_ACT>
@@ -1368,6 +1368,9 @@ static int run_bench(int device) {
                 const float qms64r = time_op([&]{ launch_quant_rows(dXf.p,dqX.p,dxsc.p,B,sh.K,kpad,64,true,true); },5,100);
                 std::printf("BENCH,N=%d,K=%d,B=%d,impl=act_quant_g64_resq,group=64,ms=%.6f,gbps=%.2f,speedup_vs_custom_fp16=1.000\n",
                             sh.N,sh.K,B,qms64r,((double)B*sh.K*6.0)/(qms64r*1e6));
+                const float qmstokenr = time_op([&]{ launch_quant_rows(dXf.p,dqX.p,dxsc.p,B,sh.K,kpad,64,false,true); },5,100);
+                std::printf("BENCH,N=%d,K=%d,B=%d,impl=act_quant_token_resq,group=0,ms=%.6f,gbps=%.2f,speedup_vs_custom_fp16=1.000\n",
+                            sh.N,sh.K,B,qmstokenr,((double)B*sh.K*6.0)/(qmstokenr*1e6));
 
                 const float fp16ms_custom = time_op([&]{ launch_fp16(dWh.p,dXh.p,dY.p,sh.N,sh.K,B); },5,100);
                 const double hbytes_custom = (double)sh.N*sh.K*2.0 + (double)B*sh.K*2.0 + (double)B*sh.N*4.0;

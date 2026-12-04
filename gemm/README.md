@@ -110,6 +110,8 @@ The harness intentionally tests the accuracy of these combinations separately:
 - `roww_xg128`: row-wise weight scale, grouped activation scales
 - `wg128_xtoken`: grouped weight scales, token-wise activation scale
 - `g128_both`, `g64_both`, `g32_both`: both operands grouped
+- `*_resq`: residual-int8 activations, including token-wise activation scales
+  combined with grouped weight scales
 
 Scale storage is fp32 in this research harness. At group 64 the weight-scale
 traffic is 4/64 = 6.25 percent of the int8 payload; at group 32 it is 12.5

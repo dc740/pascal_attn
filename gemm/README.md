@@ -321,3 +321,12 @@ What the numbers show:
   substitute for perplexity or task evaluation of a specific LLM.
 - CUDA graph capture, multi-GPU splitting, and torch/vllm binding glue are not
   part of this phase.
+
+## Future variant: W8A16 (dequantize-weights, fp16 activations)
+
+A simpler sibling design worth evaluating before committing to W8A8 in production: keep activations in fp16/fp32, store only weights int8, dequantize per block inside the kernel and multiply in fp32.
+
+- Captures most of the batch-1 bandwidth win (~2x ceiling, same halved weight traffic) with zero activation-quantization error. The sweep showed activation quantization is the dominant accuracy risk; W8A16 removes it entirely.
+- Does not use dp4a (needs int8xint8), so it gives up the 4x compute path — acceptable where decode is bandwidth-bound (batch 1-4), wrong trade where compute matters (batch 8+, prefill).
+- Straightforward integration: no activation quantizer to fuse, no residual plane; conversion is a static weight repack only.
+- Verdict is empirical: measure W8A16 vs the `*_resq` variants on real model weights before choosing a production path.

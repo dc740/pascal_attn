@@ -1,6 +1,9 @@
 # Prerequisites
 *.d
 
+# Local build tree
+/build/
+
 # Object files
 *.o
 *.ko

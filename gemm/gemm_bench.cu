@@ -578,6 +578,166 @@ static void launch_fp16(const __half* W, const __half* X, float* Y,
     }
 }
 
+// ---------------- W8A16 dequantize kernel ----------------
+// int8 weights [N,kpad] + fp32 scales, fp16 or fp32 activations, fp32
+// accumulation. No dp4a and no activation quantization: each 16-byte weight
+// chunk is expanded to fp32 in registers and multiplied by the activation.
+// A 16-byte chunk never crosses a GROUP boundary (GROUP is a multiple of 16),
+// so the per-lane partial for a chunk is scaled once by the group scale.
+// For GROUP=0 the row scale is applied after the warp reduction.
+
+union Char16 {
+    int4 raw;
+    char4 c[4];
+};
+
+// Loads 16 activation values of type T starting at base + c*16 and returns
+// them as fp32. Two 16-byte loads for half, four for float.
+template<typename T>
+struct ActVec16;
+
+template<>
+struct ActVec16<__half> {
+    float v[16];
+    __device__ inline void load(const __half* p, int chunk) {
+        Half8 a0, a1;
+        const int4* q = reinterpret_cast<const int4*>(p) + chunk * 2;
+        a0.raw = __ldg(q);
+        a1.raw = __ldg(q + 1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f0 = __half22float2(a0.h2[j]);
+            const float2 f1 = __half22float2(a1.h2[j]);
+            v[j * 2] = f0.x;
+            v[j * 2 + 1] = f0.y;
+            v[8 + j * 2] = f1.x;
+            v[8 + j * 2 + 1] = f1.y;
+        }
+    }
+};
+
+template<>
+struct ActVec16<float> {
+    float v[16];
+    __device__ inline void load(const float* p, int chunk) {
+        const float4* q = reinterpret_cast<const float4*>(p) + chunk * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float4 f = __ldg(q + j);
+            v[j * 4] = f.x;
+            v[j * 4 + 1] = f.y;
+            v[j * 4 + 2] = f.z;
+            v[j * 4 + 3] = f.w;
+        }
+    }
+};
+
+template<int BATCH, int GROUP, typename ACT>
+__global__ void w8a16_gemm_kernel(
+        const int8_t* __restrict__ W,
+        const ACT* __restrict__ X,
+        const float* __restrict__ wscales,
+        float* __restrict__ Y,
+        int N, int kpad, int wscale_stride) {
+    static_assert(GROUP == 0 || (GROUP % 16 == 0 && GROUP <= 512), "bad GROUP");
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps_per_block = blockDim.x >> 5;
+    const int row = blockIdx.x * warps_per_block + warp;
+    if (row >= N) return;
+
+    const int chunks = kpad >> 4;
+    const int4* wrow = reinterpret_cast<const int4*>(W + (size_t)row * (size_t)kpad);
+    float facc[BATCH];
+#pragma unroll
+    for (int b = 0; b < BATCH; ++b) facc[b] = 0.0f;
+
+    for (int c = lane; c < chunks; c += 32) {
+        Char16 w;
+        w.raw = __ldg(wrow + c);
+        float wv[16];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wv[j * 4] = (float)w.c[j].x;
+            wv[j * 4 + 1] = (float)w.c[j].y;
+            wv[j * 4 + 2] = (float)w.c[j].z;
+            wv[j * 4 + 3] = (float)w.c[j].w;
+        }
+        float ws = 1.0f;
+        if constexpr (GROUP != 0) {
+            const int g = c / (GROUP / 16);
+            const int wg = wscale_stride == 1 ? 0 : g;
+            ws = __ldg(wscales + (size_t)row * (size_t)wscale_stride + wg);
+        }
+#pragma unroll
+        for (int b = 0; b < BATCH; ++b) {
+            ActVec16<ACT> a;
+            a.load(X + (size_t)b * (size_t)kpad, c);
+            float part = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) part += wv[i] * a.v[i];
+            facc[b] += ws * part;
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+        for (int b = 0; b < BATCH; ++b) {
+            facc[b] += __shfl_xor_sync(0xffffffffu, facc[b], off, 32);
+        }
+    }
+    if (lane == 0) {
+        float ws = 1.0f;
+        if constexpr (GROUP == 0) ws = __ldg(wscales + row);
+#pragma unroll
+        for (int b = 0; b < BATCH; ++b) {
+            Y[(size_t)b * (size_t)N + row] = facc[b] * ws;
+        }
+    }
+}
+
+template<int BATCH, typename ACT>
+static void launch_w8a16_batch(
+        const int8_t* W, const ACT* X,
+        const float* ws, float* Y,
+        int N, int kpad, int group, int wstride, cudaStream_t stream) {
+    constexpr int THREADS = 256;
+    constexpr int WPB = THREADS / 32;
+    const int blocks = (N + WPB - 1) / WPB;
+    switch (group) {
+        case 0:   w8a16_gemm_kernel<BATCH,0,ACT><<<blocks,THREADS,0,stream>>>(W,X,ws,Y,N,kpad,wstride); break;
+        case 16:  w8a16_gemm_kernel<BATCH,16,ACT><<<blocks,THREADS,0,stream>>>(W,X,ws,Y,N,kpad,wstride); break;
+        case 32:  w8a16_gemm_kernel<BATCH,32,ACT><<<blocks,THREADS,0,stream>>>(W,X,ws,Y,N,kpad,wstride); break;
+        case 64:  w8a16_gemm_kernel<BATCH,64,ACT><<<blocks,THREADS,0,stream>>>(W,X,ws,Y,N,kpad,wstride); break;
+        case 128: w8a16_gemm_kernel<BATCH,128,ACT><<<blocks,THREADS,0,stream>>>(W,X,ws,Y,N,kpad,wstride); break;
+        case 256: w8a16_gemm_kernel<BATCH,256,ACT><<<blocks,THREADS,0,stream>>>(W,X,ws,Y,N,kpad,wstride); break;
+        case 512: w8a16_gemm_kernel<BATCH,512,ACT><<<blocks,THREADS,0,stream>>>(W,X,ws,Y,N,kpad,wstride); break;
+        default:
+            std::fprintf(stderr, "unsupported group %d\n", group);
+            std::exit(2);
+    }
+}
+
+// Activation rows are padded to kpad like the weights, so the inner loop has
+// no tail guard. ACT selects the activation storage type (half or float).
+template<typename ACT>
+static void launch_w8a16(
+        const int8_t* W, const ACT* X,
+        const float* ws, float* Y,
+        int N, int kpad, int batch, int group, int wstride,
+        cudaStream_t stream = 0) {
+    switch (batch) {
+        case 1: launch_w8a16_batch<1,ACT>(W,X,ws,Y,N,kpad,group,wstride,stream); break;
+        case 2: launch_w8a16_batch<2,ACT>(W,X,ws,Y,N,kpad,group,wstride,stream); break;
+        case 4: launch_w8a16_batch<4,ACT>(W,X,ws,Y,N,kpad,group,wstride,stream); break;
+        case 8: launch_w8a16_batch<8,ACT>(W,X,ws,Y,N,kpad,group,wstride,stream); break;
+        default:
+            std::fprintf(stderr, "unsupported batch %d (compiled batches: 1,2,4,8)\n", batch);
+            std::exit(2);
+    }
+}
+
 // ---------------- benchmark utility kernels ----------------
 
 __device__ inline unsigned hash32(unsigned x) {
@@ -925,6 +1085,76 @@ static bool test_int_case(int N, int K, int B, const Scheme& s, unsigned seed, c
     return ok;
 }
 
+static float act_to_float(__half v) { return __half2float(v); }
+static float act_to_float(float v) { return v; }
+
+// Host reference for W8A16: dequantize the int8 weights with their scales and
+// multiply by the (already rounded) activation values in fp32.
+template<typename ACT>
+static void ref_w8a16_cpu(const std::vector<int8_t>& qW, const std::vector<ACT>& X,
+                          const std::vector<float>& ws, std::vector<float>& Y,
+                          int N, int kpad, int B, int group, int wstride) {
+    Y.assign((size_t)B * N, 0.0f);
+    for (int row = 0; row < N; ++row) {
+        for (int k = 0; k < kpad; ++k) {
+            const int g = group == 0 ? 0 : k / group;
+            const int wg = wstride == 1 ? 0 : g;
+            const float wv = (float)qW[(size_t)row * kpad + k] * ws[(size_t)row * wstride + wg];
+            for (int b = 0; b < B; ++b) {
+                const float xv = act_to_float(X[(size_t)b * kpad + k]);
+                Y[(size_t)b * N + row] += wv * xv;
+            }
+        }
+    }
+}
+
+static bool test_w8a16_case(int N, int K, int B, int group, unsigned seed) {
+    const int kpad = (int)roundup_size((size_t)K, 512);
+    const int wstride = group == 0 ? 1 : kpad / group;
+    std::vector<int8_t> qW((size_t)N * kpad, 0);
+    std::vector<float> ws((size_t)N * wstride);
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> qdist(-127,127);
+    std::uniform_real_distribution<float> sdist(0.0002f, 0.002f);
+    for (int row = 0; row < N; ++row) {
+        for (int k = 0; k < K; ++k) qW[(size_t)row * kpad + k] = (int8_t)qdist(rng);
+    }
+    for (float& v : ws) v = sdist(rng);
+
+    std::vector<float> Xf((size_t)B * kpad, 0.0f);
+    fill_normal_parallel(Xf, seed + 3);
+    bool ok = true;
+    for (int act = 0; act < 2; ++act) {
+        std::vector<float> ref;
+        std::vector<float> got;
+        DevBuf<int8_t> dW(qW.size());
+        DevBuf<float> dws(ws.size()), dY((size_t)B * N);
+        dW.copy_in(qW); dws.copy_in(ws);
+        if (act == 0) {
+            std::vector<__half> Xh(Xf.size());
+            for (size_t i = 0; i < Xf.size(); ++i) Xh[i] = __float2half(Xf[i]);
+            DevBuf<__half> dX(Xh.size());
+            dX.copy_in(Xh);
+            launch_w8a16<__half>(dW.p,dX.p,dws.p,dY.p,N,kpad,B,group,wstride);
+            ref_w8a16_cpu<__half>(qW,Xh,ws,ref,N,kpad,B,group,wstride);
+        } else {
+            DevBuf<float> dX(Xf.size());
+            dX.copy_in(Xf);
+            launch_w8a16<float>(dW.p,dX.p,dws.p,dY.p,N,kpad,B,group,wstride);
+            ref_w8a16_cpu<float>(qW,Xf,ws,ref,N,kpad,B,group,wstride);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        dY.copy_out(got);
+        Metrics m = compute_metrics(ref,got);
+        const bool pass = m.rms_rel_pct < 0.01;
+        ok = ok && pass;
+        std::printf("correctness_w8a16 N=%d K=%d B=%d group=%d act=%s rmsrel=%.5g%% maxabs=%.3g %s\n",
+                    N,K,B,group,act==0?"fp16":"fp32",m.rms_rel_pct,m.max_abs,pass?"PASS":"FAIL");
+    }
+    return ok;
+}
+
 static bool test_quant_device(unsigned seed) {
     const int rows = 9, K = 177;
     const int kpad = (int)roundup_size((size_t)K, 512);
@@ -1070,6 +1300,15 @@ static int run_correctness(int device) {
     ok &= test_int_case(33,1024,8,g64_res,23,handle);
     ok &= test_quant_device(23);
     ok &= test_fp16_and_cublas(handle,31);
+    ok &= test_w8a16_case(1,16,1,16,41);
+    ok &= test_w8a16_case(7,64,1,64,42);
+    ok &= test_w8a16_case(33,80,4,64,43);
+    ok &= test_w8a16_case(65,512,8,128,44);
+    ok &= test_w8a16_case(19,4096,8,64,45);
+    ok &= test_w8a16_case(23,4096,1,0,46);
+    ok &= test_w8a16_case(23,4096,8,0,47);
+    ok &= test_w8a16_case(5,14336,4,128,48);
+    ok &= test_w8a16_case(29,1024,4,16,49);
 
     CUBLAS_CHECK(cublasDestroy(handle));
     std::printf("correctness_summary %s\n", ok?"PASS":"FAIL");
@@ -1215,6 +1454,53 @@ static int run_accuracy(int device, int part) {
             dY.copy_out(out);
             print_acc_line(c,s.name,compute_metrics(ref,out));
             (void)gnum;
+        }
+
+        // W8A16 variants: the same static weight quantizations, but fp16/fp32
+        // activations and in-kernel dequantization. There is no activation
+        // quantization step, so the only added error is fp16 input rounding.
+        {
+            std::vector<__half> Xhp((size_t)c.B * kpad, __float2half(0.0f));
+            std::vector<float> Xfp((size_t)c.B * kpad, 0.0f);
+            for (int b = 0; b < c.B; ++b) {
+                for (int k = 0; k < c.K; ++k) {
+                    Xhp[(size_t)b * kpad + k] = __float2half(X[(size_t)b * c.K + k]);
+                    Xfp[(size_t)b * kpad + k] = X[(size_t)b * c.K + k];
+                }
+            }
+            DevBuf<__half> dXhp(Xhp.size());
+            DevBuf<float> dXfp(Xfp.size()), dY16(ref.size());
+            dXhp.copy_in(Xhp);
+            dXfp.copy_in(Xfp);
+            for (int wg16 : {0, 64, 16}) {
+                const WeightQuantCache* qwptr = nullptr;
+                for (const auto& q : wcache) {
+                    if (q.group == wg16 && q.grouped == (wg16 != 0)) qwptr = &q;
+                }
+                if (!qwptr) {
+                    std::fprintf(stderr, "internal weight quantization cache miss (w8a16)\n");
+                    return 2;
+                }
+                const int wstride = wg16 == 0 ? 1 : kpad / wg16;
+                DevBuf<int8_t> dqW(qwptr->qW.size());
+                DevBuf<float> dwsc(qwptr->wsc.size());
+                dqW.copy_in(qwptr->qW);
+                dwsc.copy_in(qwptr->wsc);
+                char name[32];
+                std::snprintf(name, sizeof(name), "w8a16_%s", wg16 == 0 ? "wrow" : (wg16 == 64 ? "wg64" : "wg16"));
+                launch_w8a16<__half>(dqW.p,dXhp.p,dwsc.p,dY16.p,c.N,kpad,c.B,wg16,wstride);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<float> out;
+                dY16.copy_out(out);
+                print_acc_line(c,name,compute_metrics(ref,out));
+                std::snprintf(name, sizeof(name), "w8a16f_%s", wg16 == 0 ? "wrow" : (wg16 == 64 ? "wg64" : "wg16"));
+                launch_w8a16<float>(dqW.p,dXfp.p,dwsc.p,dY16.p,c.N,kpad,c.B,wg16,wstride);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaDeviceSynchronize());
+                dY16.copy_out(out);
+                print_acc_line(c,name,compute_metrics(ref,out));
+            }
         }
 
         // Calibrated-outlier hybrid experiment. This is an accuracy model of the proposed
@@ -1396,6 +1682,19 @@ static int run_bench(int device) {
                     const double bytes = int8_logical_bytes(sh.N,kpad,B,s);
                     std::printf("BENCH,N=%d,K=%d,B=%d,impl=w8a8_dp4a_%s,group=%d,ms=%.6f,gbps=%.2f,speedup_vs_custom_fp16=%.3f\n",
                                 sh.N,sh.K,B,s.name,s.group,ms,bytes/(ms*1e6),fp16ms_custom/ms);
+                }
+
+                // W8A16: int8 weights dequantized in-kernel, fp16 activations.
+                // dXh rows are K == kpad elements, which matches the padded layout.
+                for (int wg16 : {0, 64, 16}) {
+                    const int wstride = wg16 == 0 ? 1 : kpad / wg16;
+                    const float ms = time_op([&]{
+                        launch_w8a16<__half>(dqW.p,dXh.p,dwsc.p,dY.p,sh.N,kpad,B,wg16,wstride);
+                    },5,100);
+                    const double bytes = (double)nw + (double)sh.N * wstride * 4.0
+                                       + (double)B * kpad * 2.0 + (double)B * sh.N * 4.0;
+                    std::printf("BENCH,N=%d,K=%d,B=%d,impl=w8a16_%s,group=%d,ms=%.6f,gbps=%.2f,speedup_vs_custom_fp16=%.3f\n",
+                                sh.N,sh.K,B,wg16==0?"wrow":(wg16==64?"wg64":"wg16"),wg16,ms,bytes/(ms*1e6),fp16ms_custom/ms);
                 }
             }
         }

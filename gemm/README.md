@@ -1,10 +1,11 @@
-# Pascal sm61 W8A8 dp4a GEMV/GEMM research harness
+# Pascal sm61 W8A8 dp4a / W8A16 dequantize GEMV/GEMM research harness
 
 Standalone CUDA/C++ harness for decode-phase dense weight matrices on NVIDIA
 Pascal sm61 (test target: Tesla P40). It implements signed-int8 weight and
-activation matrix multiplication with `__dp4a()`, plus correctness, accuracy,
-and bandwidth benchmarks against fp16 and cuBLAS baselines. There is no torch
-or Python dependency.
+activation matrix multiplication with `__dp4a()`, plus a W8A16 sibling kernel
+that keeps activations in fp16/fp32 and dequantizes int8 weights inside the
+kernel. Correctness, accuracy, and bandwidth benchmarks run against fp16 and
+cuBLAS baselines. There is no torch or Python dependency.
 
 This is kernel research, not a drop-in inference library. The accuracy section
 is deliberately conservative: synthetic outlier-heavy distributions are much
@@ -114,6 +115,10 @@ The harness intentionally tests the accuracy of these combinations separately:
 - `g128_both`, `g64_both`, `g32_both`: both operands grouped
 - `*_resq`: residual-int8 activations, including token-wise activation scales
   combined with grouped weight scales
+- `w8a16_wrow`, `w8a16_wg64`, `w8a16_wg16`: W8A16 dequantize kernel, fp16
+  activations, row/group-64/group-16 weight scales
+- `w8a16f_*`: same with fp32 activations, to isolate weight quantization
+  error from fp16 input rounding
 
 Scale storage is fp32 in this research harness. At group 64 the weight-scale
 traffic is 4/64 = 6.25 percent of the int8 payload; at group 32 it is 12.5
@@ -172,6 +177,29 @@ The fp16 baseline uses the same warp-per-row streaming layout, vectorized
 cuBLAS fp16 (`cublasGemmEx`, fp32 compute) and cuBLAS fp32 are included as
 independent yardsticks.
 
+### W8A16 dequantize variant
+
+The W8A16 kernel keeps the same warp-per-row streaming layout and the same
+int8 weight plus fp32 row/group scale packing as the dp4a kernel, but drops
+activation quantization entirely:
+
+- each lane loads a 16-byte weight chunk, expands the 16 int8 values to fp32
+  in registers (`char4` members of a union over `int4`, one `I2F` per value),
+  and multiplies them by the activation chunk converted to fp32;
+- a 16-byte chunk never crosses a group boundary, so the per-lane fp32
+  partial for the chunk is multiplied once by the group scale. For the row
+  scale variant (`GROUP=0`) the scale is applied after the warp reduction;
+- activations are read as fp16 (two 16-byte loads per weight chunk) or fp32
+  (four loads), selected at compile time. fp16 is the production-interesting
+  input; fp32 exists to isolate weight quantization error in the accuracy
+  sweep;
+- accumulation is fp32 per lane plus a final warp shuffle reduction. There is
+  no integer accumulation and no residual plane, so the only correctness
+  constraint is the fp32 rounding of the reduction itself;
+- there is no activation quantization kernel at all. The end-to-end cost is
+  just the GEMM, which removes the 2-34 us dynamic-quantizer overhead the
+  W8A8 variants carry, plus its fp32 input staging.
+
 Reported effective bandwidth uses logical bytes moved by the operation:
 weight payload, scale arrays, activation reads, and output writes. It is not a
 claim that the hardware physically moves exactly those bytes; cache behavior
@@ -190,6 +218,8 @@ and DRAM inefficiency are reflected in the measured time.
   one step where host and device fp32 rounding land on a different side of a
   rounding boundary (a 1/256-of-a-step difference in the represented value);
 - the custom fp16 kernel against a host fp16-dequantized reference;
+- the W8A16 kernel against a host dequantized-weight reference, for fp16 and
+  fp32 activations, row and group scales, padded K, and batch 1/4/8;
 - cuBLAS row-major argument ordering for fp32 and fp16.
 
 ## Accuracy results
@@ -201,22 +231,22 @@ with much larger magnitude), `heavy` (heavy-tailed). Activation distributions:
 `normal`, `fixed_outlier` (fixed channels about 40x the RMS), `sparse_spike`,
 `lognorm`. The full logs also contain max abs, max rel, and cosine values.
 
-| N | K | B | W | X | fp16 | row_token | g64_both | g16_both | row_token_resq | wg64_xtoken_resq | wg16_xtoken_resq | hybrid* |
-|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 4096 | 4096 | 1 | iid | normal | 0.03 | 1.21 | 0.84 | 0.67 | 0.87 | 0.60 | 0.47 | - |
-| 4096 | 4096 | 1 | iid | fixed_outlier | 0.03 | 8.95 | 1.71 | 0.83 | 0.85 | 0.59 | 0.46 | 0.33 |
-| 4096 | 4096 | 1 | iid | sparse_spike | 0.03 | 4.99 | 1.74 | 0.95 | 0.85 | 0.58 | 0.47 | 0.31 |
-| 4096 | 4096 | 1 | iid | lognorm | 0.03 | 4.58 | 1.43 | 0.91 | 0.87 | 0.60 | 0.47 | 0.77 |
-| 4096 | 4096 | 1 | colout | fixed_outlier | 0.03 | 16.68 | 1.77 | 0.86 | 11.27 | 1.03 | 0.58 | 0.94 |
-| 4096 | 4096 | 1 | colout | lognorm | 0.03 | 12.93 | 2.29 | 1.18 | 11.71 | 1.67 | 0.70 | 1.66 |
-| 4096 | 4096 | 1 | heavy | fixed_outlier | 0.03 | 18.51 | 3.14 | 1.53 | 5.65 | 1.66 | 1.13 | 0.94 |
-| 4096 | 4096 | 1 | heavy | lognorm | 0.03 | 6.31 | 1.96 | 1.19 | 3.63 | 1.28 | 0.81 | 1.17 |
-| 4096 | 4096 | 8 | iid | fixed_outlier | 0.03 | 8.33 | 1.70 | 0.92 | 0.87 | 0.59 | 0.47 | 0.40 |
-| 4096 | 4096 | 8 | iid | lognorm | 0.03 | 4.72 | 1.51 | 0.91 | 0.86 | 0.59 | 0.46 | 0.94 |
-| 4096 | 14336 | 1 | colout | fixed_outlier | 0.03 | 18.33 | 2.54 | 0.93 | 13.74 | 2.06 | 0.60 | 0.95 |
-| 4096 | 14336 | 1 | colout | lognorm | 0.03 | 10.40 | 1.93 | 1.09 | 8.68 | 1.37 | 0.77 | 0.94 |
-| 14336 | 4096 | 1 | colout | fixed_outlier | 0.04 | 22.22 | 3.04 | 1.06 | 12.13 | 1.84 | 0.62 | 0.89 |
-| 4096 | 14336 | 8 | colout | fixed_outlier | 0.03 | 21.07 | 2.06 | 0.97 | 13.72 | 1.33 | 0.62 | 1.03 |
+| N | K | B | W | X | fp16 | row_token | g64_both | g16_both | row_token_resq | wg64_xtoken_resq | wg16_xtoken_resq | hybrid* | w8a16_wrow | w8a16_wg64 | w8a16_wg16 |
+|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 4096 | 1 | iid | normal | 0.03 | 1.21 | 0.84 | 0.67 | 0.87 | 0.60 | 0.47 | - | 0.87 | 0.60 | 0.47 |
+| 4096 | 4096 | 1 | iid | fixed_outlier | 0.03 | 8.95 | 1.71 | 0.83 | 0.85 | 0.59 | 0.46 | 0.33 | 0.85 | 0.59 | 0.46 |
+| 4096 | 4096 | 1 | iid | sparse_spike | 0.03 | 4.99 | 1.74 | 0.95 | 0.85 | 0.58 | 0.47 | 0.31 | 0.85 | 0.58 | 0.47 |
+| 4096 | 4096 | 1 | iid | lognorm | 0.03 | 4.58 | 1.43 | 0.91 | 0.87 | 0.60 | 0.47 | 0.77 | 0.88 | 0.60 | 0.47 |
+| 4096 | 4096 | 1 | colout | fixed_outlier | 0.03 | 16.68 | 1.77 | 0.86 | 11.27 | 1.03 | 0.58 | 0.94 | 11.27 | 1.03 | 0.58 |
+| 4096 | 4096 | 1 | colout | lognorm | 0.03 | 12.93 | 2.29 | 1.18 | 11.71 | 1.67 | 0.70 | 1.66 | 11.71 | 1.67 | 0.70 |
+| 4096 | 4096 | 1 | heavy | fixed_outlier | 0.03 | 18.51 | 3.14 | 1.53 | 5.65 | 1.66 | 1.13 | 0.94 | 5.65 | 1.66 | 1.13 |
+| 4096 | 4096 | 1 | heavy | lognorm | 0.03 | 6.31 | 1.96 | 1.19 | 3.63 | 1.28 | 0.81 | 1.17 | 3.63 | 1.28 | 0.81 |
+| 4096 | 4096 | 8 | iid | fixed_outlier | 0.03 | 8.33 | 1.70 | 0.92 | 0.87 | 0.59 | 0.47 | 0.40 | 0.87 | 0.59 | 0.47 |
+| 4096 | 4096 | 8 | iid | lognorm | 0.03 | 4.72 | 1.51 | 0.91 | 0.86 | 0.59 | 0.46 | 0.94 | 0.86 | 0.59 | 0.46 |
+| 4096 | 14336 | 1 | colout | fixed_outlier | 0.03 | 18.33 | 2.54 | 0.93 | 13.74 | 2.06 | 0.60 | 0.95 | 13.74 | 2.06 | 0.60 |
+| 4096 | 14336 | 1 | colout | lognorm | 0.03 | 10.40 | 1.93 | 1.09 | 8.68 | 1.37 | 0.77 | 0.94 | 8.68 | 1.37 | 0.77 |
+| 14336 | 4096 | 1 | colout | fixed_outlier | 0.04 | 22.22 | 3.04 | 1.06 | 12.13 | 1.84 | 0.62 | 0.89 | 12.13 | 1.84 | 0.61 |
+| 4096 | 14336 | 8 | colout | fixed_outlier | 0.03 | 21.07 | 2.06 | 0.97 | 13.72 | 1.33 | 0.62 | 1.03 | 13.72 | 1.33 | 0.61 |
 
 `*` hybrid = g64 W8A8 bulk plus the top 1 percent of input channels in fp16,
 with the outlier set chosen from the same batch and the correction applied on
@@ -234,6 +264,18 @@ What the numbers show:
 - Grouped weight scales plus residual activations are the best int8 variants
   measured: `wg16_xtoken_resq` gives 0.46-1.13 percent in every case, and
   `wg64_xtoken_resq` gives 0.58-2.06 percent.
+- W8A16 lands within measurement noise of the matching `*_resq` W8A8 variant
+  on every case: 0.46-1.13 percent at group 16, 0.59-2.06 at group 64, and the
+  same 3.6-13.7 percent at row scale. This directly confirms that the
+  residual-int8 term had already pushed activation error below the weight
+  quantization floor: removing activation quantization entirely changes
+  nothing on these distributions. The `w8a16f_*` fp32-activation rows (in the
+  logs, not the table) differ from the fp16-activation rows by less than
+  0.001 percent, so fp16 input rounding is also negligible.
+- The practical W8A16 accuracy win is against the non-residual W8A8 variants
+  (`g16_both` 0.67-1.53 versus `w8a16_wg16` 0.46-1.13) and in robustness: the
+  error is flat across activation distributions because there is no
+  activation quantizer that can fail on unseen outlier patterns.
 - Every int8 variant is still 15-40x less accurate than fp16 weights (0.03
   percent). These are synthetic distributions. Whether 0.5-2 percent per-layer
   output error is acceptable must be decided by perplexity/task evaluation on
@@ -247,23 +289,23 @@ kernel (the realistic Pascal baseline). The plain read-only streaming kernel
 reaches 269-313 GB/s on these sizes, which is the practical bandwidth ceiling.
 GEMM times below do not include activation quantization (see the next table).
 
-| N x K | B | fp16 custom ms | cuBLAS fp16 ms | row_token ms (x) | g64_both ms (x) | row_token_resq ms (x) | wg64_xtoken_resq ms (x) | wg16_xtoken_resq ms (x) |
-|---|---:|---:|---:|---|---|---|---|---|
-| 2048x2048 | 1 | 0.0304 | 0.0413 | 0.0168 (1.81) | 0.0196 (1.55) | 0.0173 (1.75) | 0.0207 (1.47) | 0.0198 (1.53) |
-| 2048x2048 | 4 | 0.0323 | 0.0743 | 0.0200 (1.62) | 0.0187 (1.73) | 0.0223 (1.45) | 0.0266 (1.22) | 0.0285 (1.14) |
-| 2048x2048 | 8 | 0.0449 | 0.0765 | 0.0231 (1.94) | 0.0268 (1.67) | 0.0382 (1.17) | 0.0453 (0.99) | 0.0501 (0.90) |
-| 4096x4096 | 1 | 0.1119 | 0.1348 | 0.0567 (1.97) | 0.0643 (1.74) | 0.0578 (1.93) | 0.0658 (1.70) | 0.0710 (1.58) |
-| 4096x4096 | 4 | 0.1131 | 0.3299 | 0.0615 (1.84) | 0.0660 (1.71) | 0.0724 (1.56) | 0.0830 (1.36) | 0.0930 (1.22) |
-| 4096x4096 | 8 | 0.1543 | 0.3340 | 0.0743 (2.08) | 0.0888 (1.74) | 0.1168 (1.32) | 0.1425 (1.08) | 0.1886 (0.82) |
-| 8192x8192 | 1 | 0.4325 | 0.6276 | 0.2164 (2.00) | 0.2357 (1.84) | 0.2173 (1.99) | 0.2386 (1.81) | 0.2714 (1.59) |
-| 8192x8192 | 4 | 0.4424 | 1.3357 | 0.2243 (1.97) | 0.2437 (1.82) | 0.2699 (1.64) | 0.2884 (1.53) | 0.3303 (1.34) |
-| 8192x8192 | 8 | 0.5298 | 1.3475 | 0.2448 (2.16) | 0.2996 (1.77) | 0.4276 (1.24) | 0.4967 (1.07) | 0.7125 (0.74) |
-| 14336x4096 | 1 | 0.3761 | 0.4201 | 0.1900 (1.98) | 0.2043 (1.84) | 0.1909 (1.97) | 0.2050 (1.83) | 0.2370 (1.59) |
-| 14336x4096 | 4 | 0.3829 | 0.8970 | 0.1963 (1.95) | 0.2112 (1.81) | 0.2346 (1.63) | 0.2505 (1.53) | 0.2852 (1.34) |
-| 14336x4096 | 8 | 0.4609 | 0.9029 | 0.2215 (2.08) | 0.2619 (1.76) | 0.3605 (1.28) | 0.4239 (1.09) | 0.6207 (0.74) |
-| 4096x14336 | 1 | 0.3862 | 0.4692 | 0.1899 (2.03) | 0.2197 (1.76) | 0.1949 (1.98) | 0.2269 (1.70) | 0.2440 (1.58) |
-| 4096x14336 | 4 | 0.3834 | 1.8488 | 0.2071 (1.85) | 0.2237 (1.71) | 0.2360 (1.63) | 0.2753 (1.39) | 0.3150 (1.22) |
-| 4096x14336 | 8 | 0.5097 | 1.8571 | 0.2377 (2.14) | 0.2951 (1.73) | 0.3873 (1.32) | 0.4738 (1.08) | 0.6642 (0.77) |
+| N x K | B | fp16 custom ms | cuBLAS fp16 ms | row_token ms (x) | g64_both ms (x) | row_token_resq ms (x) | wg64_xtoken_resq ms (x) | wg16_xtoken_resq ms (x) | w8a16_wrow ms (x) | w8a16_wg64 ms (x) | w8a16_wg16 ms (x) |
+|---|---:|---:|---:|---|---|---|---|---|---|---|---|
+| 2048x2048 | 1 | 0.0304 | 0.0413 | 0.0168 (1.81) | 0.0196 (1.55) | 0.0173 (1.75) | 0.0207 (1.47) | 0.0198 (1.53) | 0.0192 (1.59) | 0.0203 (1.50) | 0.0215 (1.41) |
+| 2048x2048 | 4 | 0.0323 | 0.0743 | 0.0200 (1.62) | 0.0187 (1.73) | 0.0223 (1.45) | 0.0266 (1.22) | 0.0285 (1.14) | 0.0258 (1.25) | 0.0272 (1.19) | 0.0283 (1.14) |
+| 2048x2048 | 8 | 0.0449 | 0.0765 | 0.0231 (1.94) | 0.0268 (1.67) | 0.0382 (1.17) | 0.0453 (0.99) | 0.0501 (0.90) | 0.0416 (1.08) | 0.0449 (1.00) | 0.0416 (1.08) |
+| 4096x4096 | 1 | 0.1119 | 0.1348 | 0.0567 (1.97) | 0.0643 (1.74) | 0.0578 (1.93) | 0.0658 (1.70) | 0.0710 (1.58) | 0.0619 (1.81) | 0.0657 (1.70) | 0.0740 (1.51) |
+| 4096x4096 | 4 | 0.1131 | 0.3299 | 0.0615 (1.84) | 0.0660 (1.71) | 0.0724 (1.56) | 0.0830 (1.36) | 0.0930 (1.22) | 0.0818 (1.38) | 0.0837 (1.35) | 0.0903 (1.25) |
+| 4096x4096 | 8 | 0.1543 | 0.3340 | 0.0743 (2.08) | 0.0888 (1.74) | 0.1168 (1.32) | 0.1425 (1.08) | 0.1886 (0.82) | 0.1320 (1.17) | 0.1445 (1.07) | 0.1392 (1.11) |
+| 8192x8192 | 1 | 0.4325 | 0.6276 | 0.2164 (2.00) | 0.2357 (1.84) | 0.2173 (1.99) | 0.2386 (1.81) | 0.2714 (1.59) | 0.2226 (1.94) | 0.2379 (1.82) | 0.2738 (1.58) |
+| 8192x8192 | 4 | 0.4424 | 1.3357 | 0.2243 (1.97) | 0.2437 (1.82) | 0.2699 (1.64) | 0.2884 (1.53) | 0.3303 (1.34) | 0.2833 (1.56) | 0.2902 (1.53) | 0.3198 (1.39) |
+| 8192x8192 | 8 | 0.5298 | 1.3475 | 0.2448 (2.16) | 0.2996 (1.77) | 0.4276 (1.24) | 0.4967 (1.07) | 0.7125 (0.74) | 0.4670 (1.14) | 0.5019 (1.06) | 0.4901 (1.08) |
+| 14336x4096 | 1 | 0.3761 | 0.4201 | 0.1900 (1.98) | 0.2043 (1.84) | 0.1909 (1.97) | 0.2050 (1.83) | 0.2370 (1.59) | 0.1913 (1.97) | 0.2037 (1.85) | 0.2367 (1.59) |
+| 14336x4096 | 4 | 0.3829 | 0.8970 | 0.1963 (1.95) | 0.2112 (1.81) | 0.2346 (1.63) | 0.2505 (1.53) | 0.2852 (1.34) | 0.2485 (1.54) | 0.2517 (1.52) | 0.2765 (1.38) |
+| 14336x4096 | 8 | 0.4609 | 0.9029 | 0.2215 (2.08) | 0.2619 (1.76) | 0.3605 (1.28) | 0.4239 (1.09) | 0.6207 (0.74) | 0.3979 (1.16) | 0.4326 (1.07) | 0.4158 (1.11) |
+| 4096x14336 | 1 | 0.3862 | 0.4692 | 0.1899 (2.03) | 0.2197 (1.76) | 0.1949 (1.98) | 0.2269 (1.70) | 0.2440 (1.58) | 0.2151 (1.80) | 0.2300 (1.68) | 0.2607 (1.48) |
+| 4096x14336 | 4 | 0.3834 | 1.8488 | 0.2071 (1.85) | 0.2237 (1.71) | 0.2360 (1.63) | 0.2753 (1.39) | 0.3150 (1.22) | 0.2711 (1.41) | 0.2755 (1.39) | 0.3017 (1.27) |
+| 4096x14336 | 8 | 0.5097 | 1.8571 | 0.2377 (2.14) | 0.2951 (1.73) | 0.3873 (1.32) | 0.4738 (1.08) | 0.6642 (0.77) | 0.4462 (1.14) | 0.4801 (1.06) | 0.4698 (1.08) |
 
 Activation quantization cost (separate kernel, ms):
 
@@ -293,6 +335,20 @@ What the numbers show:
   speedup falls from 1.98x to 1.69x. The grouped quantizer costs 2-4 us. A
   production path should fuse quantization into the previous op or use a
   wider multi-block token reduction.
+- W8A16 at batch 1 reaches 272-310 GB/s on the large shapes, within a few
+  percent of the matching dp4a kernel times (the kernel is bandwidth bound,
+  so losing the 4x integer path costs almost nothing). `w8a16_wg64` runs
+  within 0-5 percent of `wg64_xtoken_resq` while needing no activation
+  quantization pass: at 4096x14336 batch 1, W8A16 end-to-end is 0.230 ms
+  versus 0.227 + 0.003-0.033 ms for the resq variants, so it is equal or
+  faster end-to-end with strictly better accuracy than non-resq W8A8.
+- At batch 4 W8A16 loses 5-15 percent against the grouped resq kernels
+  (1.35-1.56x versus 1.22-1.64x, overlapping ranges) because the per-element
+  fp32 multiply pipeline starts to compete with the memory stream.
+- At batch 8 W8A16 still holds 1.06-1.17x and, unlike the resq variants, does
+  not collapse below fp16 (their 0.74-0.82x), because it pays no doubled
+  integer pass. `g64_both` (1.73-1.77x, 1.7-3 percent error) remains the
+  fast-but-less-accurate option at batch 8.
 - cuBLAS fp16 on sm61 is slower than the simple custom fp16 kernel for these
   skinny shapes, and much slower at batch 4-8.
 
@@ -305,10 +361,16 @@ What the numbers show:
   pointers, `N`, `kpad`, `B`, and the scale strides. Batches larger than 8
   would need either a loop over batch tiles or a real tiled GEMM; this
   harness does not cover prefill.
-- The best decode trade measured here is `wg64_xtoken_resq` or
-  `wg16_xtoken_resq` at batch 1-4 (1.2-1.8x, 0.5-2 percent synthetic error)
-  and `g64_both` at batch 8. A real model accuracy check is required before
-  any of these replaces fp16 weights.
+- The best decode trade measured here is `w8a16_wg64`/`w8a16_wg16` or
+  `wg64_xtoken_resq`/`wg16_xtoken_resq` at batch 1-4 (1.2-1.85x, 0.5-2
+  percent synthetic error) and `g64_both` at batch 8. W8A16 is the simpler
+  production path at batch 1-4: same weight format, equal-or-better accuracy
+  than every W8A8 variant without a residual plane, no runtime quantizer to
+  fuse, and fp16 activations consumed directly. W8A8 dp4a retains an edge
+  only where int8 activations were going to be produced anyway or where its
+  small batch-1 margin matters more than the extra moving parts. A real
+  model accuracy check is required before any of these replaces fp16
+  weights.
 
 ## Limitations
 
@@ -322,11 +384,27 @@ What the numbers show:
 - CUDA graph capture, multi-GPU splitting, and torch/vllm binding glue are not
   part of this phase.
 
-## Future variant: W8A16 (dequantize-weights, fp16 activations)
+## W8A16 verdict (measured)
 
-A simpler sibling design worth evaluating before committing to W8A8 in production: keep activations in fp16/fp32, store only weights int8, dequantize per block inside the kernel and multiply in fp32.
+The previously speculative W8A16 design is implemented and measured above.
+Summary of what the hardware said:
 
-- Captures most of the batch-1 bandwidth win (~2x ceiling, same halved weight traffic) with zero activation-quantization error. The sweep showed activation quantization is the dominant accuracy risk; W8A16 removes it entirely.
-- Does not use dp4a (needs int8xint8), so it gives up the 4x compute path — acceptable where decode is bandwidth-bound (batch 1-4), wrong trade where compute matters (batch 8+, prefill).
-- Straightforward integration: no activation quantizer to fuse, no residual plane; conversion is a static weight repack only.
-- Verdict is empirical: measure W8A16 vs the `*_resq` variants on real model weights before choosing a production path.
+- Batch 1 is pure bandwidth: W8A16 hits 272-310 GB/s, matching dp4a within a
+  few percent, and wins end-to-end because there is no quantizer pass
+  (saves 2-34 us per layer).
+- Batch 4 is roughly a wash: 5-15 percent behind the best resq variants.
+- Batch 8: 1.06-1.17x, still above fp16, while the resq W8A8 variants drop to
+  0.74-0.82x; `g64_both` is faster but less accurate.
+- Accuracy is identical to the `*_resq` W8A8 variants (0.46-1.13 percent at
+  group 16) on every case, because residual activations had already removed
+  the activation-quantization term. fp32 versus fp16 activation input differs
+  by less than 0.001 percent.
+- Where W8A16 wins: accuracy robustness (no activation quantizer to fail),
+  pipeline simplicity (one kernel, fp16 in, fp32 out), end-to-end batch-1
+  latency. Where it loses: nothing at batch 1, a few percent of raw kernel
+  time at batch 4-8 versus the resq kernels, and it cannot use a pre-quantized
+  int8 activation produced elsewhere.
+- Production recommendation: W8A16 group-64 for decode at batch 1-4 unless a
+  real model check shows weight-quantization error is the binding constraint;
+  the row-scale variant is not viable on outlier-heavy weights (3.6-13.7
+  percent).

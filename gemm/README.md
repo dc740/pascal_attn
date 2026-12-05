@@ -5,7 +5,9 @@ Pascal sm61 (test target: Tesla P40). It implements signed-int8 weight and
 activation matrix multiplication with `__dp4a()`, plus a W8A16 sibling kernel
 that keeps activations in fp16/fp32 and dequantizes int8 weights inside the
 kernel. Correctness, accuracy, and bandwidth benchmarks run against fp16 and
-cuBLAS baselines. There is no torch or Python dependency.
+cuBLAS baselines. The CUDA harness itself has no torch or Python dependency;
+the validation utilities use Python, and the model-quality simulation also uses
+torch/transformers.
 
 This is kernel research, not a drop-in inference library. The accuracy section
 is deliberately conservative: synthetic outlier-heavy distributions are much
@@ -29,6 +31,12 @@ make
 split modes exist so validation jobs stay short. The Makefile links cudart,
 cuBLAS, and cuBLASLt statically, so a binary built in a CUDA devel container
 runs on a host that only has the NVIDIA driver.
+
+The CPU-only parts of the Python validation utilities have small self-tests:
+
+```sh
+python3 -m unittest test_extract_weights.py test_model_quality.py
+```
 
 ## Problem shape and data layout
 
@@ -278,8 +286,140 @@ What the numbers show:
   activation quantizer that can fail on unseen outlier patterns.
 - Every int8 variant is still 15-40x less accurate than fp16 weights (0.03
   percent). These are synthetic distributions. Whether 0.5-2 percent per-layer
-  output error is acceptable must be decided by perplexity/task evaluation on
-  a real model, which is not done here.
+  output error is acceptable is a model-quality question, answered for one
+  concrete model in the next section.
+
+## Real-model validation
+
+### Weight-matrix error on Qwen3-4B
+
+`extract_weights.py` exports real safetensors matrices to the harness weight
+file format. The measured set was every q/k/v/o and gate/up/down projection
+from layers 0, 17, and 35 of Qwen3-4B-Instruct-2507: 21 full matrices, no
+clipping or calibration. Each matrix ran at batch 8 against a CPU fp32
+reference with the same four synthetic activation probes used above. These
+probes are not real model activations; this step validates the weight fit and
+kernel numerics, not end-to-end quality.
+
+Across all probes, W8A16 output RMS error was 0.4482-0.5053 percent at group
+16 and 0.5719-0.6571 percent at group 64. On the normal probe the ranges were
+0.4631-0.4856 and 0.5905-0.6345 percent. The fp16 baseline was 0.017-0.030
+percent. Residual-int8 W8A8 at group 16 again matched W8A16 within measurement
+noise, while plain grouped W8A8 at group 64 degraded to 1.8464 percent in the
+worst fixed-outlier case. Static weight-fit error alone was 0.4723-0.4883
+percent at group 16 and 0.6003-0.6376 percent at group 64, so most of the
+W8A16 error is the irreducible weight representation error rather than kernel
+or activation error.
+
+The measured weight distributions are not adversarial compared with the
+synthetic column-outlier cases: input-column RMS max/median ratios were only
+1.03-2.00, although individual weights do reach 7.46-35.14x the matrix RMS.
+This explains why the group-64 row results are close to the synthetic `iid`
+cases rather than the worst synthetic `colout` cases.
+
+### End-to-end quality gate
+
+Matrix error does not answer whether errors compound through the network. The
+quality gate therefore used `model_quality.py`, a torch-level
+quantize+dequantize simulation of exactly the W8A16 weight contract: symmetric
+signed int8, round-to-nearest, clamp +/-127, and `absmax/127` scales per output
+row and input group. It does not use the custom kernel and does not quantize
+activations. Dequantized weights are stored back into the fp16 model, which is
+slightly conservative because the production kernel applies fp32 scales
+without first rounding the dequantized matrix to fp16.
+
+The model was fp16 Qwen3-4B-Instruct-2507. Body quantization covered all 252
+transformer linear layers (q/k/v/o plus gate/up/down in all 36 layers). The
+production-like variants keep the input embedding and tied lm_head fp16. Two
+head-inclusive controls were also measured: one unties and quantizes only
+lm_head while the embedding stays fp16, and one quantizes the shared
+embedding/head tensor so both uses see quantization error.
+
+Evaluation was teacher-forced next-token prediction on WikiText-2 raw test.
+Each window contained 32 contiguous non-overlapping chunks of 1024 tokens
+(32,736 scored positions), with no added BOS/EOS. Full softmax distributions
+were compared in fp32. KL below is `KL(fp16 || quantized)` in nats per scored
+token. The first window (chunks 0-31) and the disjoint second window (chunks
+32-63) both ran every variant. Per-token NLL differences are paired against the
+fp16 run on identical positions. A reproduction pass looks like:
+
+```sh
+python3 model_quality.py --model /path/to/Qwen3-4B-Instruct-2507 \
+  --text /path/to/wiki.test.raw --output qgate.json --device cuda:0 \
+  --seq-len 1024 --num-chunks 32 --skip-chunks 0
+```
+
+Use `--skip-chunks 32` for the second window. The exact-KL baseline cache needs
+about 20 GiB of host memory at these settings.
+
+The aggregate body-weight RMS error in this simulation was 0.4767 percent at
+group 16 and 0.6091 percent at group 64, matching the extracted-matrix fit
+above. First-window results:
+
+| quantized weights | group | perplexity | delta | top-1 agreement | KL mean | KL p95 | KL p99 | KL max |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| none (fp16 baseline) | - | 10.9553 | - | - | - | - | - | - |
+| body only | 16 | 10.9609 | +0.051% | 99.25% | 0.000275 | 0.000758 | 0.002122 | 0.224 |
+| body + lm_head, embedding fp16 | 16 | 10.9558 | +0.005% | 98.91% | 0.000396 | 0.001071 | 0.002431 | 0.225 |
+| body + shared embedding/head | 16 | 10.9563 | +0.010% | 98.92% | 0.000397 | 0.001084 | 0.002469 | 0.219 |
+| body only | 64 | 10.9878 | +0.297% | 99.04% | 0.000461 | 0.001276 | 0.003287 | 0.616 |
+| body + lm_head, embedding fp16 | 64 | 10.9917 | +0.333% | 98.78% | 0.000608 | 0.001648 | 0.003790 | 0.623 |
+| body + shared embedding/head | 64 | 10.9903 | +0.320% | 98.78% | 0.000606 | 0.001663 | 0.003847 | 0.558 |
+
+The reverse-direction mean KL was only slightly higher in the first window
+(0.000286 versus 0.000275 for group-16 body-only and 0.000487 versus 0.000461
+for group-64 body-only), so the distribution shift is small in both directions.
+Rare tail positions are larger: reverse-KL maxima were 0.495 at group 16 and
+1.473 at group 64 for the body-only variants. The 95 percent chunk-paired
+confidence interval for the group-16 body-only perplexity delta in the first
+window was +0.001 to +0.102 percent; for group 64 it was +0.228 to +0.367
+percent.
+
+Second-window results:
+
+| quantized weights | group | perplexity | delta | top-1 agreement | KL mean |
+|---|---:|---:|---:|---:|---:|
+| none (fp16 baseline) | - | 11.6330 | - | - | - |
+| body only | 16 | 11.6452 | +0.105% | 99.22% | 0.000263 |
+| body + lm_head, embedding fp16 | 16 | 11.6418 | +0.076% | 98.98% | 0.000383 |
+| body + shared embedding/head | 16 | 11.6411 | +0.069% | 98.99% | 0.000384 |
+| body only | 64 | 11.6751 | +0.362% | 99.06% | 0.000484 |
+| body + lm_head, embedding fp16 | 64 | 11.6798 | +0.403% | 98.79% | 0.000634 |
+| body + shared embedding/head | 64 | 11.6785 | +0.391% | 98.78% | 0.000634 |
+
+Across both windows (65,472 scored positions), the mean paired NLL difference
+corresponds to a perplexity cost of about +0.078 percent for group-16 body-only
+and +0.329 percent for group-64 body-only. Head-inclusive totals are about
++0.040 percent at group 16 and +0.368 percent at group 64; shared
+embedding/head totals are +0.040 and +0.355 percent. The apparently lower
+group-16 head-inclusive perplexity is not evidence that quantization improves
+the model: it is a small cross-entropy interaction on this eval, while the
+direct distribution measurements (KL and top-1 agreement) unambiguously show
+added divergence. At group 64, where the degradation is larger, quantizing
+lm_head adds a small but repeatable cost: the body-only-to-head-inclusive
+delta rises by 0.036 and 0.041 percentage points in the two windows.
+
+What the quality gate shows:
+
+- There is no evidence of catastrophic compounding. Quantizing every body
+  linear in all 36 layers produces only 0.00026-0.00048 mean KL and about
+  0.7-1.0 percent teacher-forced top-1 disagreement, despite 0.48-0.61 percent
+  weight RMS error per matrix.
+- The cost is real and repeatable, not noise-free: group 16 loses about 0.08
+  percent perplexity and group 64 about 0.33 percent on this eval. The coarser
+  group-64 format saves scale traffic but costs roughly 4x the group-16
+  perplexity delta.
+- Quantizing lm_head adds a measurable distribution shift (first-window mean
+  KL rises from 0.000275 to 0.000396 at group 16 and from 0.000461 to 0.000608
+  at group 64) and lowers top-1 agreement by 0.26-0.35 percentage points. At
+  group 64 it also adds a small repeatable perplexity increment. Quantizing the
+  input embedding as part of the tied tensor adds almost no further effect in
+  this model.
+- Thus the fp16 embedding/head exclusion is a conservative safety choice, not
+  a measured hard requirement on this eval. It is still the prudent default:
+  head quantization is the largest incremental distribution perturbation tested
+  here, and this gate does not measure long-form instruction following or
+  code-task regressions.
 
 ## Performance results
 
@@ -368,9 +508,10 @@ What the numbers show:
   than every W8A8 variant without a residual plane, no runtime quantizer to
   fuse, and fp16 activations consumed directly. W8A8 dp4a retains an edge
   only where int8 activations were going to be produced anyway or where its
-  small batch-1 margin matters more than the extra moving parts. A real
-  model accuracy check is required before any of these replaces fp16
-  weights.
+  small batch-1 margin matters more than the extra moving parts. The
+  real-model quality gate above supports W8A16 as a production candidate;
+  the remaining integration work is binding glue and end-to-end benchmarking,
+  not another matrix-level correctness question.
 
 ## Limitations
 
@@ -379,8 +520,14 @@ What the numbers show:
 - The activation quantizer accepts fp32 input. A production fp16 model would
   normally quantize directly from fp16; the additional input rounding is small
   compared with int8 error but should be included in an end-to-end model test.
-- Synthetic distributions are evidence about quantization failure modes, not a
-  substitute for perplexity or task evaluation of a specific LLM.
+- Synthetic distributions are evidence about quantization failure modes. The
+  real-model gate is stronger evidence, but it still covers only one model, one
+  fp16 torch pipeline, and teacher-forced WikiText-2 windows. It does not
+  measure long autoregressive drift, instruction following, code tasks, or
+  other models; those need a target-workload check before a broad rollout.
+- The torch quality simulation stores dequantized weights in fp16, while the
+  CUDA kernel applies fp32 scales directly. That makes the simulation slightly
+  conservative but not bit-identical to kernel numerics.
 - CUDA graph capture, multi-GPU splitting, and torch/vllm binding glue are not
   part of this phase.
 
@@ -404,7 +551,11 @@ Summary of what the hardware said:
   latency. Where it loses: nothing at batch 1, a few percent of raw kernel
   time at batch 4-8 versus the resq kernels, and it cannot use a pre-quantized
   int8 activation produced elsewhere.
-- Production recommendation: W8A16 group-64 for decode at batch 1-4 unless a
-  real model check shows weight-quantization error is the binding constraint;
-  the row-scale variant is not viable on outlier-heavy weights (3.6-13.7
-  percent).
+- Quality-gate verdict: **ship** W8A16 for decode at batch 1-4. Group 16 is
+  the low-risk default: its measured model cost is about +0.08 percent
+  WikiText-2 perplexity, while batch-1 kernel speedups remain about 1.4-1.6x.
+  Group 64 is a conditional speed option, not a default: it is roughly 12-16
+  percent faster than group 16 on the large batch-1 kernel shapes but costs
+  about +0.33 percent perplexity. Keep embeddings and lm_head fp16 in the first
+  production version. The row-scale variant is not viable on outlier-heavy
+  weights (3.6-13.7 percent matrix error).

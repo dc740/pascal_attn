@@ -4,9 +4,9 @@ Standalone CUDA experiment for the Qwen4-style Gated DeltaNet (GDN) recurrence
 on NVIDIA Pascal `sm_61`, with the Tesla P40 (GP102) as the target card. The
 repository is self-contained: no PyTorch or Python runtime is required.
 
-Status: research code. The decode recurrence is implemented and validated on
-hardware. Chunked prefill is intentionally not implemented yet; see the scope
-section before using this as a model implementation.
+Status: research code. The decode recurrence and a first chunked WY-scan
+prefill implementation are implemented and validated on hardware. This is still
+a kernel harness rather than a model implementation; see the scope section.
 
 ## Scope
 
@@ -17,7 +17,7 @@ It does not implement:
 - the causal depthwise conv1d or SiLU that produce q/k/v;
 - the gated RMSNorm and z gate applied after the recurrence;
 - CUDA graph capture or integration into a serving engine;
-- the chunked WY-representation prefill scan.
+- the conv1d/output-norm fusion and batching needed by a serving engine.
 
 Inputs are therefore the post-conv, post-SiLU q/k/v vectors and the pre-gating
 `a`/`b` vectors for one token. The output is the raw recurrence output before
@@ -157,11 +157,55 @@ State, q, and k base pointers must be sufficiently aligned for vector accesses
 satisfies this. Rows are naturally aligned because the Qwen4 row widths are
 512 bytes for fp32 state and 256 bytes for fp16 state.
 
+## Chunked prefill scan
+
+`gdn_prefill.cu` implements the parallel prefill scan. It is mathematically
+the same recurrence, reorganized with the chunk-local WY representation; it is
+not an fp16 or sparsity approximation. The public input/output arrays keep the
+same token-major layout as decode. The state remains in this harness'
+transposed layout `[value_head][V][K]` (not the `[H][K][V]` layout commonly
+used in FLA/Hugging Face diagrams), and `out` is fp32 for every prompt token.
+
+For each chunk the implementation:
+
+1. converts normalized fp16 q/k to fp32 and forms an inclusive cumulative sum
+   of the log decay `g` inside the chunk;
+2. forms the strictly lower-triangular matrix
+   `A[i,j] = beta_i exp(g_i - g_j) (k_i . k_j)`;
+3. computes `(I + A)^-1` with a custom batched triangular-inverse kernel;
+4. forms the WY tensors `w` and `u` and uses a sequential cross-chunk state
+   kernel for `z = u - w H0^T`, decay scaling, and
+   `H1 = exp(g_last) H0 + sum_i exp(g_last - g_i) z_i k_i^T`;
+5. writes each token output as the entering-state contribution plus the
+   causal intra-chunk quadratic correction.
+
+The dense batched matrix multiplies use statically linked fp32 cuBLAS. The
+triangular inverse, normalization/gating, cross-chunk state scan, and state
+scaling are custom Pascal kernels. The final partial chunk is launched with
+its real row count for output GEMMs; this is required because writing padded
+scratch rows directly into the compact token output would corrupt adjacent
+device allocations.
+
+Chunk size is a correctness/performance tradeoff. The implementation supports
+64, 128, and 256. Chunk 64 is currently the useful operating point; larger
+chunks increase the quadratic/inverse work and the triangular inverse is not
+yet competitive on Pascal.
+
+The API accepts an fp16 or fp32 state object at the prefill boundary, but all
+scan arithmetic is fp32. With fp16 storage the initial state is rounded once
+on input and the final state once on output; unlike decode, fp16 rounding is
+not applied after every token inside the scan. A serving integration that
+uses fp16 decode state should therefore treat prefill-to-decode state
+rounding as a boundary conversion, not as bit-identical token-by-token
+recurrence state.
+
 ## Build and test
 
 Requirements: CUDA 12.x `nvcc` and a Pascal `sm_61` GPU. The Makefile uses
-`-arch=sm_61` and statically links the CUDA runtime, so the resulting binaries
-do not need the build container's CUDA shared libraries.
+`-arch=sm_61` and statically links the CUDA runtime and cuBLAS, so the resulting
+binaries do not need the build container's CUDA shared libraries. Static cuBLAS
+makes the binaries large, but keeps deployment independent of the host CUDA
+installation.
 
 ```sh
 cd gdn
@@ -176,7 +220,12 @@ Useful options:
 ./build/correctness --device 0 --quick
 ./build/bench --device 0 --iters 200
 ./build/bench --device 0 --quick
+./build/bench --device 0 --prefill-only
 ```
+
+`bench` runs decode and prefill benchmarks by default. Use `--no-prefill` for
+the original decode-only harness or `--prefill-only` for the prompt-length
+scan comparison.
 
 `correctness` emits CSV rows. Important columns are implementation error against
 the matching-reference state type, then the inherent fp16-state error against
@@ -218,6 +267,45 @@ activations. They support fp16 state as numerically plausible for decode-state
 capacity experiments, but they do not prove end-to-end model quality. That
 still needs perplexity or task validation with real weights and real prompts.
 
+### Chunked prefill correctness
+
+The full harness also compares chunked prefill token outputs and final states
+against the fp32 sequential CPU recurrence. Cases cover chunk sizes 64, 128,
+and 256; exact chunks; lengths one row below and one row above chunk
+boundaries; a one-token prompt; repeated keys, outliers, weak decay, and tiny
+q/k vectors; grouped h2/k1 and full-Qwen4 h32/k16 shapes; and consecutive plus
+modulo key-head mapping. The full run ended with `correctness_failures=0` and
+zero non-finite outputs.
+
+Selected full-Qwen4 or stress rows are:
+
+| case | length | chunk | output rel L2 | final-state rel L2 |
+|---|---:|---:|---:|---:|
+| random h32/k16 consecutive | 130 | 64 | 4.48e-7 | 2.78e-7 |
+| random h32/k16 modulo | 67 | 64 | 4.28e-7 | 3.03e-7 |
+| outlier h32/k16 consecutive | 130 | 128 | 3.77e-7 | 4.60e-7 |
+| weak-decay h32/k16 consecutive | 300 | 256 | 5.97e-7 | 5.20e-7 |
+| repeated-key h1/k1 | 130 | 64 | 5.43e-7 | 2.92e-7 |
+| weak-decay h1/k1 | 130 | 64 | 4.47e-7 | 3.57e-7 |
+| tiny-qk h1/k1 | 67 | 64 | 6.44e-7 | 9.97e-8 |
+| random h1/k1 non-multiple | 65 | 64 | 1.21e-6 | 8.60e-8 |
+
+These errors are fp32 reassociation-level differences, not bitwise equality.
+The scan and recurrence use different floating-point operation orders, so exact
+bitwise agreement is not expected; the observed errors are at normal fp32
+roundoff scale even for repeated-key/outlier stress inputs. The worst shown
+output error, 1.21e-6 for a non-multiple single-head case, remains far below
+the harness threshold and is small compared with the inherent fp16-state error
+measured for decode.
+
+Two fp16-state boundary cases also passed. Their CPU reference rounds the input
+state to fp16, runs the recurrence internally in fp32, and rounds the final
+state once, matching the prefill API contract. The h1/k1 length-65 case had
+output/final-state relative L2 errors of 1.21e-6/1.80e-6; the h32/k16 length-130
+case had 4.47e-7/1.24e-5. This validates the half load/store boundary only. It
+is not evidence that fp16 prefill state is bit-compatible with decode's
+token-by-token fp16 state rotation.
+
 ## Benchmark methodology
 
 Validation GPU properties reported by the harness:
@@ -243,6 +331,14 @@ engine prediction.
 rows, `ms_per_token` is the total time for 30 GDN layer launches and
 `model_tokens_per_s` is the inverse of that total. These are upper bounds for
 the recurrence portion only.
+
+For prefill, `bench --prefill-only` compares a sequential loop of the fp16
+`opt_r4` decode recurrence with the fp32 chunked scan. Inputs are generated on
+device. Reported time is per one logical Qwen4 GDN layer for the whole prompt;
+`tokens_per_s` is the inverse per-layer rate. This is a kernel-only comparison
+and excludes conv1d, projections, output norm/gate, attention layers, MoE work,
+and engine batching. Workspace is additional temporary memory, not persistent
+KV/state memory.
 
 ## Measured performance
 
@@ -286,6 +382,36 @@ achievable GDDR5 bandwidth. The fp16 kernel is nevertheless about 1.90x faster
 than fp32 state in the rotation test, close to the ideal 2x state-traffic
 reduction.
 
+### Chunked prefill versus sequential decode recurrence
+
+Full-range validation run, fp16 decode-state sequential baseline versus fp32
+chunked prefill scan. Time is per one logical Qwen4 GDN layer.
+
+| prompt length | sequential fp16 ms | chunk64 ms / speedup | chunk128 ms / speedup | chunk256 ms / speedup |
+|---:|---:|---:|---:|---:|
+| 512 | 3.38 | 3.21 / 1.05x | 5.58 / 0.61x | 14.82 / 0.23x |
+| 1024 | 6.82 | 5.19 / 1.31x | 8.83 / 0.77x | 21.02 / 0.32x |
+| 2048 | 12.67 | 9.29 / 1.36x | 16.96 / 0.75x | 43.73 / 0.29x |
+| 4096 | 23.26 | 17.52 / 1.33x | 32.66 / 0.71x | 82.30 / 0.28x |
+| 8192 | 46.22 | 35.53 / 1.30x | 65.60 / 0.70x | 167.09 / 0.28x |
+| 16384 | 92.50 | 70.21 / 1.32x | 130.55 / 0.71x | 334.70 / 0.28x |
+| 32768 | 185.00 | 138.36 / 1.34x | 257.58 / 0.72x | 653.39 / 0.28x |
+
+Chunk64 crosses over at roughly 512-1024 prompt tokens and reaches about 237k
+kernel-only tokens/s at length 32768, compared with about 177k tokens/s for
+the sequential fp16 recurrence. This is a real but modest 1.34x recurrence-layer
+speedup, not the order-of-magnitude gain a tensor-core architecture should
+eventually provide. Chunks 128 and 256 are currently slower than sequential
+decode because the quadratic/inverse work grows faster than the small-matrix
+kernels can exploit it on Pascal.
+
+The workspace is large: 68.1 MiB at length 512, 545 MiB at 4096, and 4360 MiB
+at 32768 for chunk64/256 (4104 MiB for chunk128). This follows from materializing
+per-head/per-chunk fp32 intermediates for the batched formulation. It fits the
+24 GiB P40 validation card but is the main integration concern. A production
+version should fuse/stream the cross-chunk scan and reuse grouped-key
+intermediates before accepting long prompts in a memory-constrained engine.
+
 ### Smaller shapes
 
 The single-head and two-value-head cases are dominated by fixed launch and
@@ -295,26 +421,21 @@ us for one fp32 value head, 3.73 us for one fp16 value head, 4.07 us for one
 fp32 key group of two value heads, and 3.95 us for the fp16 form. The naive
 kernel took about 49 us for either single-head storage type.
 
-## Prefill boundary
+## Prefill/decode boundary
 
-`gdn_decode_sequence` exists so correctness tests can run long token sequences,
-but it launches the same one-token recurrence repeatedly. It is not a chunked
-prefill kernel.
+`gdn_decode_sequence` still exists as a correctness and baseline utility, but it
+is no longer the only prefill path. `gdn_prefill_chunked` computes every prompt
+output and leaves the final recurrence state in the same `[value_head][V][K]`
+layout consumed by decode. A serving integration can therefore run chunked
+prefill once, keep or convert the final state to the decode storage type, and
+then use `gdn_decode`/`gdn_decode_sequence` for subsequent generated tokens.
 
-A sequential prefill scan is linear in sequence length and carries the state in
-a single dependency chain. Using the cache-best full-layer fp16 time above as a
-rough scaling point, 1024 prompt tokens would cost about `1024 * 5.61 us =
-5.75 ms` per GDN layer, or about 172 ms across 30 GDN layers, before counting
-conv1d, projections, full-attention layers, MoE work, or host synchronization.
-That is not acceptable as a performant long-prompt prefill path. A real prefill
-implementation needs the chunked scan/WY representation used by FLA/HF, with
-intra-chunk matmuls and a much shorter sequential scan over chunks.
-
-Implementing chunked prefill on Pascal is a separate kernel-design problem:
-Pascal has no tensor cores or asynchronous copies, and fp16 cannot be used as a
-fast arithmetic format. The correct next step is an fp32-accumulating chunked
-kernel with explicit tiling and a measured fp32/fp16 state-storage policy, not
-simply reusing this decode kernel for every prompt token.
+The fp32 scan is mathematically equivalent to the recurrence up to fp32
+reassociation. It is not bitwise identical to sequential fp32 because matrix
+multiplication and the chunk scan reorder additions. The fp16-state decode
+path additionally rounds at state boundaries, so fp16 prefill/decode equality
+is not expected or claimed. End-to-end quality still requires real-model
+validation.
 
 ## Limitations
 
@@ -331,3 +452,11 @@ simply reusing this decode kernel for every prompt token.
 - fp16 state halves memory traffic and passed the stress tests above, but model
   quality validation with real weights is still required before using it in a
   serving engine.
+- Prefill currently uses fp32 cuBLAS plus custom fp32 kernels. It is only about
+  1.3x faster than the optimized sequential fp16 recurrence at long lengths;
+  Pascal lacks tensor-core acceleration for the dense chunk operations.
+- Prefill workspace is linear in prompt length and head count. The measured
+  implementation is a validation vehicle, not a memory-optimal production
+  kernel. Fusing or streaming intermediate chunk state is future work.
+- Static cuBLAS linkage makes binaries hundreds of MiB, although device-side
+  temporary memory is the more important deployment cost.

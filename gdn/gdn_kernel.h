@@ -81,3 +81,31 @@ void gdn_decode_sequence(const __half* q,
                          gdn_kv_map kv_map,
                          gdn_impl impl,
                          cudaStream_t stream);
+
+// Chunked prefill scan. chunk_size must be 64, 128, or 256. The scan keeps all
+// arithmetic in fp32. state may use fp16 storage at the input/output boundary,
+// but unlike the decode recurrence it does not round the state after every
+// token inside the scan. workspace must be device memory of at least
+// gdn_prefill_workspace_bytes(). Arrays use the same token-major layout as
+// gdn_decode_sequence and out receives every token in fp32.
+std::size_t gdn_prefill_workspace_bytes(const gdn_shape& shape,
+                                        int steps,
+                                        int chunk_size);
+
+void gdn_prefill_chunked(const __half* q,
+                         const __half* k,
+                         const __half* v,
+                         const __half* a,
+                         const __half* b,
+                         const float* A_log,
+                         const float* dt_bias,
+                         void* state,
+                         float* out,
+                         const gdn_shape& shape,
+                         int steps,
+                         int chunk_size,
+                         gdn_state_dtype state_dtype,
+                         gdn_kv_map kv_map,
+                         void* workspace,
+                         std::size_t workspace_bytes,
+                         cudaStream_t stream);

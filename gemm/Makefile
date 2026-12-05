@@ -16,7 +16,11 @@ prefill_int8_bench: prefill_int8_bench.cu
 	$(NVCC) -O3 -std=$(CXXSTD) -arch=$(ARCH) \
 	  -I$(CUTLASS_INCLUDE) -o $@ $< -lcublas
 
+prefill_int8_grouped_bench: prefill_int8_grouped_bench.cu
+	$(NVCC) -O3 -std=$(CXXSTD) -arch=$(ARCH) -lineinfo \
+	  -o $@ $< -lcublas
+
 clean:
-	rm -f gemm_bench prefill_int8_bench
+	rm -f gemm_bench prefill_int8_bench prefill_int8_grouped_bench
 
 .PHONY: all clean

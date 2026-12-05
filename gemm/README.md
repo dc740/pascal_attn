@@ -691,3 +691,60 @@ Summary of what the hardware said:
   about +0.33 percent perplexity. Keep embeddings and lm_head fp16 in the first
   production version. The row-scale variant is not viable on outlier-heavy
   weights (3.6-13.7 percent matrix error).
+
+## Grouped W8A8 prefill kernel with epilogue (measured)
+
+`prefill_int8_grouped_bench.cu` implements the full production data path that
+the core-only CUTLASS probe excluded: dynamic per-token per-64-group
+activation quantization, a tiled dp4a GEMM whose integer microtile
+accumulators flush through the fp32 group-scale product at every 64-channel
+boundary, and fp16 output conversion. Weights reuse the w8a16_pascal
+prequantized checkpoint format exactly (int8 `[N, kpad]`, fp32 scales
+`[N, kpad/64]`).
+
+The GEMM is a hand-written paired-tile kernel: 128x128 output tiles, 256
+threads, 8x8 output microtile per thread, double-buffered shared memory with
+padded rows, BK=64 so one K tile is exactly one scale group on both operands.
+The quantizer maps one warp per (token, group): lanes cover the 64 channels
+with two fp16 values each, warp-reduce amax, scale amax/127, round-to-nearest
+with clamp to +/-127, zero-fill padding channels. Correctness is exact against
+a CPU integer/grouped-fp32 reference on odd, ragged, adversarial-outlier, and
+all-zero inputs, for both the quantizer and the GEMM.
+
+Measured on a Tesla P40 (sm61), clean GPU, serialized, 30 iterations per shape:
+
+| shape N,K | M | core TOPS (no epilogue) | gemm TOPS (scales+fp16 out) | total TOPS (quantizer+gemm) | quantizer GB/s | total speedup vs same-shape cuBLAS fp16 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096,4096 | 1024 | 19.3 | 15.1 | 15.2 | 183 | 1.67x |
+| 4096,4096 | 4096 | 21.1 | 16.2 | 15.8 | 199 | 1.55x |
+| 8192,2560 | 4096 | 20.6 | 16.1 | 15.9 | 198 | 2.03x |
+| 2560,4096 | 4096 | 21.0 | 16.0 | 15.2 | 199 | 1.49x |
+| 18432,2560 | 4096 | 20.7 | 16.2 | 16.1 | 198 | 3.73x |
+| 2560,9216 | 1024 | 19.4 | 14.9 | 14.2 | 198 | 2.03x |
+| 2560,9216 | 4096 | 20.2 | 15.7 | 15.0 | 200 | 1.49x |
+
+At M=256 the total drops to 10.4-11.0 TOPS (tiles underfilled), at M=128 to
+7.4-13.7, and at M=64 the int8 path roughly ties same-shape fp16 cuBLAS; M=128
+is already clearly ahead. Small-M serving batches below the compiled decode
+sizes are not the target of this path.
+
+Honest epilogue cost: the scale flush is arithmetic, not latency. Per output
+element per 64-channel group it costs one int->float convert, one multiply,
+and one FMA on the same unified Pascal pipes that issue dp4a, against 16 dp4a
+of integer work per element per group. That is a 19 percent issue-slot floor
+at Pascal's 2:1 dp4a:fp32 rate ratio; the measured core-to-gemm delta is
+25-30 percent. An attempt to preload group scales into registers before the
+inner loop, hiding their latency behind the integer work, measurably made
+things *worse* (about 1 TOPS everywhere) because the extra live registers
+tightened the schedule; the core kernel times were unchanged across both
+experiments, so the regression is structural, not noise. The quantizer pass
+itself is cheap: 1-3 percent of total time at 115-200 GB/s depending on shape.
+
+Against the measured production fp16 linear aggregate of 5.87-5.92 effective
+TFLOP/s, the 14-16 effective int8 TOPS total is a 2.4-2.7x GEMM replacement
+including every integration cost the standalone harness can see. Applied to
+the measured prefill Amdahl decomposition (GEMM share 66.2 percent at 8192
+tokens, 53.6 percent at 32768) that projects to roughly 1.6-1.7x end-to-end
+at 8192 tokens and 1.45-1.55x at 32768 tokens, before any vLLM-side Python or
+workspace overhead. The remaining unmeasured costs are integration-level:
+activation-contiguity copies where needed, workspace allocation, and dispatch.

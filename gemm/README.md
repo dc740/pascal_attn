@@ -387,6 +387,13 @@ Second-window results:
 | body + lm_head, embedding fp16 | 64 | 11.6798 | +0.403% | 98.79% | 0.000634 |
 | body + shared embedding/head | 64 | 11.6785 | +0.391% | 98.78% | 0.000634 |
 
+The second window had the same tail pattern, with isolated maxima that were
+larger than the first-window values: for the body-only variants, forward-KL
+maxima were 0.359 at group 16 and 1.416 at group 64, and reverse-KL maxima
+were 0.783 and 2.561. These are rare tail positions, not the bulk shift: in
+either window the forward-KL p99 stayed at or below 0.0022 at group 16 and
+0.0033 at group 64.
+
 Across both windows (65,472 scored positions), the mean paired NLL difference
 corresponds to a perplexity cost of about +0.078 percent for group-16 body-only
 and +0.329 percent for group-64 body-only. Head-inclusive totals are about

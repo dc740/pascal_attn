@@ -537,6 +537,7 @@ attention, one prefill chunk equal to the prompt length) gave:
 |---:|---:|---:|---:|---:|---:|---:|
 | 4096 | 7.230 s | 566.5 tok/s | 4.938 s / 68.3% | 1.987 s / 27.5% | 0.236 s / 3.3% | about 1.0% |
 | 8192 | 15.039 s | 544.7 tok/s | 9.956 s / 66.2% | 4.029 s / 26.8% | 0.932 s / 6.2% | about 1.0% |
+| 32768, four 8192-token chunks | 74.413 s (profiled) | 440.4 tok/s | 39.873 s / 53.6% | 16.135 s / 21.7% | 17.184 s / 23.1% | about 1.3% |
 
 The GEMM attribution is strong rather than speculative: exactly 152 cuBLAS GEMM
 launches appear per prefill, matching the 152 fused body-linear modules in the
@@ -545,7 +546,11 @@ vLLM model instance (24 x 3 GDN projections, 8 x 2 attention projections, and
 inside the chunked gated-delta implementation are assigned to the recurrence
 row, not to weight-projection GEMM. Full attention grows quadratically with
 sequence length, but ordinary weight-projection GEMM still dominates these
-prompt sizes.
+prompt sizes. The 32768-token row is a production-shaped chunked-prefill profile
+(maximum 8192 new tokens per step); its wall time includes CUPTI collection and
+is therefore a conservative throughput estimate, but the activity attribution is
+the useful part. Full attention rises from 6.2% at 8192 tokens to 23.1% at
+32768 tokens, while the dp4a-addressable GEMM share falls to 53.6%.
 
 The measured fp16 linear-projection work is about 7.138 GFLOP per token. Dividing
 by the GEMM times above gives only 5.87-5.92 effective TFLOP/s for the production
@@ -608,22 +613,23 @@ measured production fp16 linear aggregate, 5.87-5.92 effective TFLOP/s: a
 20-24 TOPS grouped int8 core is 3.4-4.1x that baseline before integration
 overhead.
 
-Applying Amdahl to the measured 66.2-68.3% GEMM share gives:
+Applying Amdahl to the measured GEMM shares gives:
 
-| effective grouped-int8 core throughput | predicted prefill speedup | 8192-token prefill rate |
+| effective grouped-int8 core throughput | 8192-token speedup / rate | 32768-token speedup / rate |
 |---:|---:|---:|
-| 12 TOPS | 1.51-1.53x | about 823 tok/s |
-| 15 TOPS | 1.67-1.70x | about 912 tok/s |
-| 18 TOPS | 1.80-1.85x | about 983 tok/s |
-| 20-24 TOPS | 1.88-2.06x | about 1023-1089 tok/s |
+| 12 TOPS | 1.51x / about 823 tok/s | 1.38x / about 606 tok/s |
+| 15 TOPS | 1.67x / about 912 tok/s | 1.48x / about 653 tok/s |
+| 18 TOPS | 1.80x / about 983 tok/s | 1.56x / about 689 tok/s |
+| 20-24 TOPS | 1.88-2.00x / about 1023-1089 tok/s | 1.61-1.68x / about 708-740 tok/s |
 
 The 12 TOPS row is a conservative sensitivity case, roughly half the measured
-tiled-core throughput. It already predicts a useful 1.5x end-to-end prefill
-gain. Group-scale application, activation quantization, epilogue conversion,
-and small-projection inefficiency are real costs, so the 20-24 TOPS rows are an
-upper feasibility envelope rather than a promised end-to-end number. The GDN
-recurrence and attention keep a realistic 3-4x GEMM replacement near 2x
-end-to-end; even an infinitely fast GEMM would cap at about 3x.
+tiled-core throughput. It already predicts a useful end-to-end prefill gain even
+at 32768 tokens. Group-scale application, activation quantization, epilogue
+conversion, and small-projection inefficiency are real costs, so the 20-24 TOPS
+rows are an upper feasibility envelope rather than a promised end-to-end number.
+The GDN recurrence and attention keep a realistic 3-4x GEMM replacement below
+2x end-to-end, and long-context full attention attenuates it further; even an
+infinitely fast GEMM would cap at about 3x for the 4096/8192-token decomposition.
 
 ### Prefill verdict
 
@@ -645,10 +651,12 @@ and an end-to-end quality/latency validation.
   normally quantize directly from fp16; the additional input rounding is small
   compared with int8 error but should be included in an end-to-end model test.
 - Synthetic distributions are evidence about quantization failure modes. The
-  real-model gate is stronger evidence, but it still covers only one model, one
-  fp16 torch pipeline, and teacher-forced WikiText-2 windows. It does not
-  measure long autoregressive drift, instruction following, code tasks, or
-  other models; those need a target-workload check before a broad rollout.
+  real-model gates are stronger evidence, but they still cover a small set of
+  models, one fp16 torch pipeline, and finite teacher-forced windows. The
+  prefill W8A8 gate evaluates independent 1024-token chunks, so recurrent-state
+  drift over longer continuous streams, autoregressive compounding, instruction
+  following, interactive code editing, and other models still need a
+  target-workload check before a broad rollout.
 - The torch quality simulation stores dequantized weights in fp16, while the
   CUDA kernel applies fp32 scales directly. That makes the simulation slightly
   conservative but not bit-identical to kernel numerics.

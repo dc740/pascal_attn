@@ -35,7 +35,7 @@ runs on a host that only has the NVIDIA driver.
 The CPU-only parts of the Python validation utilities have small self-tests:
 
 ```sh
-python3 -m unittest test_extract_weights.py test_model_quality.py
+python3 -m unittest test_extract_weights.py test_model_quality.py test_model_quality_w8a8.py
 ```
 
 ## Problem shape and data layout
@@ -519,6 +519,123 @@ What the numbers show:
   real-model quality gate above supports W8A16 as a production candidate;
   the remaining integration work is binding glue and end-to-end benchmarking,
   not another matrix-level correctness question.
+
+## Prefill W8A8 feasibility on a real hybrid model (measured)
+
+The decode harness above deliberately stops at batch 8. A separate prefill
+feasibility phase was run against Qwen3.5-4B on the same Tesla P40 target. That
+model is hybrid: 24 gated-delta-net linear-attention layers and 8 full-attention
+layers. The result is positive, but with a hard architectural ceiling: only the
+weight-projection GEMMs are dp4a-addressable; the gated-delta recurrence is not.
+
+### Prefill Amdahl decomposition
+
+CUPTI activity profiles of vLLM fp16 prefill (`enforce_eager`, CUDA paged
+attention, one prefill chunk equal to the prompt length) gave:
+
+| prompt tokens | wall | prefill rate | weight-projection GEMM | GDN recurrence/convolution | full attention | remaining ops |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 7.230 s | 566.5 tok/s | 4.938 s / 68.3% | 1.987 s / 27.5% | 0.236 s / 3.3% | about 1.0% |
+| 8192 | 15.039 s | 544.7 tok/s | 9.956 s / 66.2% | 4.029 s / 26.8% | 0.932 s / 6.2% | about 1.0% |
+
+The GEMM attribution is strong rather than speculative: exactly 152 cuBLAS GEMM
+launches appear per prefill, matching the 152 fused body-linear modules in the
+vLLM model instance (24 x 3 GDN projections, 8 x 2 attention projections, and
+32 x 2 MLP projections). The single lm-head GEMV is excluded. Triton kernels
+inside the chunked gated-delta implementation are assigned to the recurrence
+row, not to weight-projection GEMM. Full attention grows quadratically with
+sequence length, but ordinary weight-projection GEMM still dominates these
+prompt sizes.
+
+The measured fp16 linear-projection work is about 7.138 GFLOP per token. Dividing
+by the GEMM times above gives only 5.87-5.92 effective TFLOP/s for the production
+fp16 path on Pascal. That is the correct baseline for the int8 comparison, not a
+marketing fp16 peak.
+
+### Real-model W8A8 quality gate
+
+The quality simulation used teacher-forced contiguous 1024-token chunks, 16
+chunks per corpus, exact fp16 baseline caches, symmetric int8 weights, dynamic
+int8 activations, and all 248 unfused transformer-body Linear modules in the HF
+model. Embeddings, lm_head, vision, and MTP weights were excluded. `wgN` means
+weight scales per output row per N input channels; `xg64` means dynamic
+activation scales per token per 64 input channels; `xtoken` means one dynamic
+activation scale per token; `resq` adds the second int8 residual plane at
+scale/256. WikiText-2 raw test was the prose corpus and a concatenated CUDA/C++
+source corpus was the coding corpus.
+
+| variant | WikiText-2 ppl delta | code ppl delta | top-1 agreement, wiki/code | verdict |
+|---|---:|---:|---:|---|
+| `wg64_xtoken` | +1.120% | +1.123% | 93.34% / 95.76% | fails |
+| `wg64_xg64` | +0.117% | +0.035% | 98.21% / 99.00% | passes |
+| `wg64_xtoken_resq` | +0.144% | +0.053% | 99.11% / 99.53% | passes |
+| `wg16_xtoken_resq` | +0.016% | +0.017% | 99.20% / 99.58% | passes |
+
+The decisive result is not that every W8A8 variant is safe: plain per-token
+activations are not. The useful result is that a single-plane grouped variant,
+`wg64_xg64`, stays far below the roughly 0.5-1% perplexity rejection threshold
+on both prose and code. Mean KL divergence against the fp16 baseline for this
+variant was 0.00164 on WikiText-2 and 0.00214 on the code corpus. The residual
+variants are still better quality-wise, but they double the integer dot-product
+work and are therefore the wrong default for prefill unless grouped activations
+fail a target-workload test.
+
+### Tiled int8 GEMM validation
+
+The original decode kernel is warp-per-row and is not a prefill design. A tiled
+validation probe instead instantiated the CUTLASS sm61 SIMT dp4a GEMM path
+(`128x256x32` threadblock, `64x64x32` warp, `1x1x4` instruction) with the exact
+memory layouts needed here: activations row-major `[M,K]`, weights row-major
+`[N,K]` viewed as the transposed conventional B matrix, and int32 output. This
+is a core-GEMM feasibility measurement only; it excludes runtime quantization,
+group-scale application, and fp16 output conversion.
+
+At M=4096 the CUTLASS sm61 kernel reached 22.7-24.7 scalar-int8 TOPS
+(multiply-add counted as two scalar operations) across representative Qwen3.5
+shapes (square 4096, qkv-like 8192x2560, output-like
+2560x4096, MLP gate/up 18432x2560, and MLP down 2560x9216). At M=1024 it reached
+21.5-24.4 TOPS; even at M=256 it reached 13.6-22.2 TOPS. Correctness was exact
+against a CPU integer reference. A simple hand-written 64x64 dp4a tile reached
+only about 8-9.5 TOPS, so the CUTLASS number should be read as evidence for a
+competent tiled implementation, not as the performance of any arbitrary dp4a
+loop.
+
+Against same-shape cuBLAS fp16 (fp32 compute, matching Pascal production use),
+the measured core-GEMM ratios were generally 2.0-3.1x. One large MLP gate/up
+case was 5.57x because cuBLAS chose an especially bad fp16 kernel there; that
+outlier should not be used as the forecast. A more robust comparison uses the
+measured production fp16 linear aggregate, 5.87-5.92 effective TFLOP/s: a
+20-24 TOPS grouped int8 core is 3.4-4.1x that baseline before integration
+overhead.
+
+Applying Amdahl to the measured 66.2-68.3% GEMM share gives:
+
+| effective grouped-int8 core throughput | predicted prefill speedup | 8192-token prefill rate |
+|---:|---:|---:|
+| 12 TOPS | 1.51-1.53x | about 823 tok/s |
+| 15 TOPS | 1.67-1.70x | about 912 tok/s |
+| 18 TOPS | 1.80-1.85x | about 983 tok/s |
+| 20-24 TOPS | 1.88-2.06x | about 1023-1089 tok/s |
+
+The 12 TOPS row is a conservative sensitivity case, roughly half the measured
+tiled-core throughput. It already predicts a useful 1.5x end-to-end prefill
+gain. Group-scale application, activation quantization, epilogue conversion,
+and small-projection inefficiency are real costs, so the 20-24 TOPS rows are an
+upper feasibility envelope rather than a promised end-to-end number. The GDN
+recurrence and attention keep a realistic 3-4x GEMM replacement near 2x
+end-to-end; even an infinitely fast GEMM would cap at about 3x.
+
+### Prefill verdict
+
+Proceed with a grouped single-plane W8A8 prefill implementation. The default
+quality/performance candidate is `wg64_xg64`: weight group 64 plus activation
+token/channel-group 64, no residual plane. Keep embeddings, lm_head, norms,
+convolution, recurrence, attention, vision, and MTP paths fp16 in the first
+version. The residual variants are quality fallbacks, not the default, because
+they double dp4a work. This is a feasibility verdict, not a claim that the vLLM
+integration already exists: the remaining work is a group-aware tiled epilogue,
+fast activation quantization, fused-projection handling for the hybrid model,
+and an end-to-end quality/latency validation.
 
 ## Limitations
 

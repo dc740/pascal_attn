@@ -306,6 +306,17 @@ class LayerValidator:
                 "overlap_frac": len(aset & rset) / max(1, len(rset)),
             }
         )
+        compressed = self.reference.compressed[:visible].float().cpu()
+        for dtype, name in ((torch.float16, "fp16"), (torch.bfloat16, "bf16")):
+            rq = q1.float().cpu().to(dtype).to(torch.float32)
+            rk = compressed.to(dtype).to(torch.float32)
+            dtype_scores = score_blocks(rq, rk)[0]
+            _, dtype_idx = exact_topk(
+                dtype_scores.unsqueeze(0), visible, cfg.block_topk
+            )
+            dtype_idx = dtype_idx[0][:k]
+            dset = set(dtype_idx[dtype_idx >= 0].tolist())
+            result[f"{name}_roundtrip_overlap"] = len(dset & rset)
         if visible > cfg.block_topk:
             ordered = torch.sort(ref_scores[:visible], descending=True).values
             result["ref_margin"] = float(

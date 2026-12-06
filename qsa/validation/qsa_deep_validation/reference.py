@@ -212,9 +212,12 @@ def compare_tensors(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, f
         return {"shape_actual": list(a.shape), "shape_expected": list(e.shape)}
     diff = (a - e).abs()
     denom = e.norm().item()
-    cos = torch.nn.functional.cosine_similarity(
-        a.reshape(-1), e.reshape(-1), dim=0, eps=1e-12
-    ).item()
+    if diff.numel() and float(diff.max()) == 0.0:
+        cos = 1.0
+    else:
+        cos = torch.nn.functional.cosine_similarity(
+            a.reshape(-1), e.reshape(-1), dim=0, eps=1e-12
+        ).item()
     return {
         "max_abs": diff.max().item() if diff.numel() else 0.0,
         "mean_abs": diff.mean().item() if diff.numel() else 0.0,

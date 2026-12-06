@@ -138,6 +138,31 @@ def summarize_events(artifact_dir: str) -> dict:
         )
         summary["target_best_rank"] = min(int(t.get("ref_rank", 10**9)) for t in target_rows)
         summary["target_worst_rank"] = max(int(t.get("ref_rank", -1)) for t in target_rows)
+
+    per_run = {}
+    for tag in sorted({e.get("run_tag", 0) for e in events}):
+        rev = [e for e in events if e.get("run_tag", 0) == tag]
+        rsteps = [e for e in rev if e.get("kind") == "step"]
+        rsel = [x for e in rsteps for x in e.get("selection", [])]
+        rsparse = [x for x in rsel if x.get("visible", 0) > 512]
+        rt = [t for x in rsel for t in x.get("targets", [])]
+        per_run[str(tag)] = {
+            "steps": len(rsteps),
+            "sparse_selection_rows": len(rsparse),
+            "reference_mean_overlap_frac": (
+                sum(float(x.get("overlap_frac", 0)) for x in rsparse) / len(rsparse)
+                if rsparse else None
+            ),
+            "implinput_mean_overlap_frac": (
+                sum(float(x.get("implinput_overlap_frac", 0)) for x in rsparse) / len(rsparse)
+                if rsparse else None
+            ),
+            "target_selected_frac": (
+                sum(bool(t.get("selected")) for t in rt) / len(rt) if rt else None
+            ),
+            "target_rows": len(rt),
+        }
+    summary["per_run"] = per_run
     return summary
 
 

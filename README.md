@@ -1,13 +1,35 @@
-# Pascal INT8 dp4a decode attention
+# dp4a-attention — Pascal INT8 dp4a decode attention (exploratory, superseded)
 
 Standalone CUDA experiment for decode-phase LLM attention on NVIDIA Pascal
-sm_61, with the Tesla P40 (GP102) as the target card. The kernel compares an
-INT8 KV-cache implementation using `dp4a` with a same-structure fp16 KV-cache
-baseline. This repository is self-contained: no PyTorch or Python build step
-is required.
+sm_61, with the Tesla P40 (GP102, compute capability 6.1) as the target card.
+The kernel compares an INT8 KV-cache implementation using `dp4a` with a
+same-structure fp16 KV-cache baseline. This repository is self-contained: no
+PyTorch or Python build step is required.
 
-Status: research code. Correctness, accuracy, and benchmark tables below are
-the evidence for the design; they are not extrapolated vendor numbers.
+This is the `dp4a-attention` branch of the `pascal_attn` kernel-research
+repository, where each kernel is validated standalone before integration into
+the [dc740/vllm](https://github.com/dc740/vllm) fork.
+
+Status: research code, deliberately not integrated. Correctness, accuracy,
+and benchmark tables below are the evidence for the design; they are not
+extrapolated vendor numbers. Two findings decide the status:
+
+- The accuracy measurements below show symmetric per-token INT8 K/V is not
+  accuracy-safe under outlier/offset stress distributions even with an exact
+  fp32 query, and the residual-query dp4a variant — the only accurate
+  integer path — reaches 1.33-1.43x at 64k context rather than the 2x the
+  byte ratio suggests. The mechanism works; the accuracy/performance
+  envelope is weak.
+- Long-context decode attention work continued instead on the sparse
+  attention direction (the `qsa-attention` branch: exact top-k block
+  selection, 13x over dense at 256k), which attacks the same cost by reading
+  fewer tokens rather than fewer bytes per token and carries no quantization
+  accuracy cost. No INT8-KV attention kernel is integrated in the vLLM fork.
+
+The branch is kept as the complete evidence record: the kernel, the lane-map
+and split-decode design notes, the stress-distribution accuracy method, and
+the integration-requirements list remain directly reusable if a grouped-scale
+or mixed-precision KV quantization design is ever evaluated.
 
 ## Why sm_61 is different
 
